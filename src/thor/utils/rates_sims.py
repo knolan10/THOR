@@ -40,10 +40,10 @@ def luminosity_distance_from_mag(M, m_lim):
     D_pc = 10 ** ((mu + 5) / 5)
     return D_pc * u.pc
 
-def get_z_limit(objects_dictionary, m_lim=24.5):
+def get_z_limit(objects_dictionary, m_lim=23.5):
     """
     Furthest redshift we could see these object based on abs magnitude
-    Default to m=24.5 (rubin single exposure limit)
+    Default to m=23.5 (Rubin single-visit limit − 1 mag detection margin)
     objects dictionary should have key object (string)
     and value M absolute magnitude (float)
     """
@@ -155,7 +155,8 @@ def redshift_wavelength(z, rest_wavelength=1216):
     """
     return rest_wavelength * (1 + z)
 
-def calculate_rates_vs_redshift(object_rates, z_min=0.0, z_max=4.0, dz=0.5, n_z_per_bin=30):
+def calculate_rates_vs_redshift(object_rates, z_min=0.0, z_max=4.0, dz=0.5, n_z_per_bin=30,
+                                tde_rate='karmen'):
     """
     Given a dictionary of z=0 volumetric rates (per Gpc^3 per year), compute
     expected events per redshift bin with PLASTiCC z-dependent rate evolution
@@ -172,6 +173,13 @@ def calculate_rates_vs_redshift(object_rates, z_min=0.0, z_max=4.0, dz=0.5, n_z_
       - plain rate: ``{'SNIa': 2.35e4 * u.Unit("1 / Gpc3"), ...}``
       - PLASTiCC nested dict: ``{'SNIa': {'z0rate': 25e-6 * u.Unit("1 / Mpc3"), ...}, ...}``
     Any astropy-compatible volume rate unit (Mpc^-3, Gpc^-3, …) is accepted.
+
+    Parameters
+    ----------
+    tde_rate : str
+        Rate evolution model for TDEs. Options:
+        'karmen' (default) — Karmen/Illustris: A·exp(γ(1+z)), γ=−0.82
+        'kochanek'         — Kochanek (2016): 10^(−5z/6)
     """
     KNOWN_TYPES = {'SNIa', 'SNII', 'SNIbc', 'SLSN-I', 'SLSN', 'TDE', 'CCSN'}
 
@@ -196,14 +204,14 @@ def calculate_rates_vs_redshift(object_rates, z_min=0.0, z_max=4.0, dz=0.5, n_z_
             z_arr    = np.linspace(z_lo_eff, z_hi, n_z_per_bin)
             # 4π × dV/dz|sr = total comoving volume element per unit z
             dVdz     = 4 * np.pi * cosmo.differential_comoving_volume(z_arr).to(u.Gpc**3 / u.sr).value
-            f_arr    = _plasticc_rate_shape(transient, z_arr)
-            counts[i] = rate_val * np.trapz(f_arr * dVdz, z_arr)
+            f_arr    = _plasticc_rate_shape(transient, z_arr, tde_rate=tde_rate)
+            counts[i] = rate_val * np.trapezoid(f_arr * dVdz, z_arr)
 
         rates_dict[transient] = np.round(counts)
 
     return rates_dict
 
-def _plasticc_rate_shape(transient, z):
+def _plasticc_rate_shape(transient, z, tde_rate='karmen'):
     """
     Returns R(z) / R(z=0) for the given transient type using PLASTiCC
     rate prescriptions (Kessler et al. 2019, arXiv:1903.11756, Table 2).
@@ -215,7 +223,8 @@ def _plasticc_rate_shape(transient, z):
     CCSN   : alias for SNII
     SLSN-I : Madau & Dickinson 2014 SFR — ψ(z)/ψ(0), A=0.015, B=2.9, C=2.7, D=5.6
     SLSN   : separate population from SLSN-I; shares same Madau & Dickinson rate shape
-    TDE    : Kochanek 2016 — 10^(-5z/6)
+    TDE    : 'karmen' (default) — Karmen/Illustris A·exp(γ(1+z)), γ=−0.82
+             'kochanek'         — Kochanek 2016: 10^(−5z/6)
     """
     z = np.atleast_1d(np.asarray(z, dtype=float))
 
@@ -243,8 +252,13 @@ def _plasticc_rate_shape(transient, z):
         factor = R_slsn(z) / R_slsn(0.0)
 
     elif transient == 'TDE':
-        # Kochanek 2016: R(z) = 10^(-5z/6) yr^-1 Mpc^-3; already R(0)=1
-        factor = 10**(-5 * z / 6)
+        if tde_rate == 'kochanek':
+            # Kochanek 2016: R(z) = 10^(-5z/6); R(0)=1
+            factor = 10 ** (-5 * z / 6)
+        else:
+            # Karmen/Illustris: R(z) = A·exp(γ(1+z)), γ=−0.82, normalised to R(0)=1
+            gamma = -0.82
+            factor = np.exp(gamma * (1 + z)) / np.exp(gamma * (1 + 0))
 
     else:
         factor = np.ones_like(z)
@@ -254,19 +268,135 @@ def _plasticc_rate_shape(transient, z):
 
 
 
-def calculate_rubin_detectable_rates(rates_vs_z, m_lim=24.5, n_z_per_bin=30, ebv=0.0, rv=3.1, f_sky=0.436, verbose=False):
+def _planck_lam(lam_aa, T_k):
+    """
+    Planck spectral radiance B_λ [erg s⁻¹ cm⁻² Å⁻¹ sr⁻¹], vectorised.
+
+    Parameters
+    ----------
+    lam_aa : float or array
+        Wavelength in Angstrom.
+    T_k : float
+        Temperature in Kelvin.
+    """
+    lam_cm = np.asarray(lam_aa, dtype=float) * 1e-8
+    h  = 6.62607015e-27   # erg s
+    c  = 2.99792458e10    # cm/s
+    kB = 1.380649e-16     # erg/K
+    x  = h * c / (lam_cm * kB * T_k)
+    return (2.0 * h * c**2 / lam_cm**5) / (np.exp(np.clip(x, 0.0, 700.0)) - 1.0)
+
+
+# ── Yao+2023 TDE g-band luminosity function (ApJ 955, 6, Table 3) ───────────────────
+# Single power-law in g-band luminosity (NOT bolometric):
+#   φ(L_g) = N0dot × (L_g / L0)^(−γ)
+#   N0dot = 1.82 (+0.48/−0.39) × 10⁻⁷  Mpc⁻³ yr⁻¹
+#   L0    = 10^43  erg s⁻¹
+#   γ     = 2.00  (+0.15/−0.14)
+# Integration range: logL_g ∈ [42, 45] (erg/s).
+_TDE_LF_GAMMA   = 2.0
+_TDE_LF_LOGLLO  = 42.0   # faint-end cutoff  [log10 erg/s]
+_TDE_LF_LOGLMAX = 45.0   # bright-end cutoff [log10 erg/s]
+
+
+def sample_logLg(n_samples, logL_lo=_TDE_LF_LOGLLO, logL_max=_TDE_LF_LOGLMAX,
+                 gamma=_TDE_LF_GAMMA):
+    """
+    Draw samples from the Yao+2023 (ApJ 955, 6) single power-law TDE
+    g-band luminosity function via analytic inverse-CDF sampling.
+
+    φ(L_g) = N0dot × (L_g / L0)^(−γ)
+
+    In log-luminosity space the PDF is p(logL) ∝ L^(1−γ).  For γ ≠ 1 the
+    inverse CDF is exact:
+        logL = log10( L_lo^e + u × (L_max^e − L_lo^e) ) / e,  e = 1 − γ
+
+    Parameters
+    ----------
+    n_samples : int
+    logL_lo   : float  Lower bound  log10(L_g [erg s⁻¹]).  Default 42.
+    logL_max  : float  Upper bound.  Default 45.
+    gamma     : float  Power-law slope.  Default 2.0 (Yao+2023).
+
+    Returns
+    -------
+    logLg : ndarray, shape (n_samples,)
+        Sampled log10 g-band luminosities in erg/s.
+    """
+    e = 1.0 - gamma            # e = −1 for γ = 2
+    L_lo_e  = 10.0 ** (e * logL_lo)
+    L_max_e = 10.0 ** (e * logL_max)
+    u = np.random.uniform(0.0, 1.0, n_samples)
+    return np.log10(L_lo_e + u * (L_max_e - L_lo_e)) / e
+
+
+def _tde_lf_det_frac(logL_min_arr, logL_lo=_TDE_LF_LOGLLO, logL_max=_TDE_LF_LOGLMAX,
+                     gamma=_TDE_LF_GAMMA):
+    """
+    Fraction of TDEs with g-band luminosity above the detection threshold,
+    using the Yao+2023 single power-law LF φ(L_g) ∝ L_g^(−γ).
+
+    For γ ≠ 1 the survival function is analytic:
+        f = (L_max^e − L_min^e) / (L_max^e − L_lo^e),  e = 1 − γ
+
+    For γ = 2 this reduces to:
+        f = (1/L_min − 1/L_max) / (1/L_lo − 1/L_max)
+
+    Note: this uses g-band luminosity throughout, consistent with the Yao+2023
+    LF definition.  The ZP_G = 89.75 conversion in the outer caller ensures
+    logL_min_arr is also in g-band erg/s.
+
+    Parameters
+    ----------
+    logL_min_arr : array-like
+        Minimum detectable log10(L_g [erg/s]) at each quadrature point.
+    logL_lo, logL_max : float
+        LF integration range.
+    gamma : float
+        Power-law slope.  Default 2.0.
+
+    Returns
+    -------
+    frac : ndarray, same shape as logL_min_arr
+    """
+    logL_min_arr = np.atleast_1d(np.asarray(logL_min_arr, dtype=float))
+    e = 1.0 - gamma            # negative for γ > 1
+
+    L_max_e = 10.0 ** (e * logL_max)
+    L_lo_e  = 10.0 ** (e * logL_lo)
+    denom   = L_max_e - L_lo_e  # < 0 for e < 0
+
+    frac = np.empty(logL_min_arr.shape)
+    for k, lm in enumerate(logL_min_arr):
+        if np.isinf(lm) or lm >= logL_max:
+            frac[k] = 0.0
+        elif lm <= logL_lo:
+            frac[k] = 1.0
+        else:
+            L_min_e = 10.0 ** (e * lm)
+            frac[k] = (L_max_e - L_min_e) / denom
+    return frac
+
+
+def calculate_rubin_detectable_rates(rates_vs_z, m_lim=23.5, n_z_per_bin=30, ebv=0.0, rv=3.1, f_sky=0.436,
+                                      tde_bb_temp_k=30000.0, verbose=False):
     """
     Compute Rubin-detectable event counts per redshift bin by convolving
     intrinsic rates with representative luminosity distributions from the
     literature, with optional Milky Way dust extinction.
     Finally, multiply rate by rubin sky coverage fraction (0.436) to get expected counts in Rubin survey.
 
-    Luminosity distributions (Gaussian in peak absolute magnitude):
+    Luminosity distributions (Gaussian in peak absolute magnitude, except TDE):
       SNIa : M = -19.3 ± 0.3  mag  [Betoule et al. 2014, A&A 568, A22]
       CCSN : M = -17.5 ± 1.5  mag  [Richardson et al. 2014, AJ 147, 118;
                                       covers IIP through Ic-BL, ~1 mag bright tail]
-      TDE  : M = -19.0 ± 1.5  mag  [Yao et al. 2023, ApJ 955, 6 (ZTF BTS);
-                                      van Velzen et al. 2021, ApJ 908, 4]
+      TDE  : Yao+2023 single power-law g-band LF — φ(L_g) = N0dot·(L_g/L0)^(−γ),
+             N0dot = 1.82e-7 Mpc⁻³ yr⁻¹, L0 = 10^43 erg/s, γ = 2.0.
+             L_g is g-band (not bolometric). At redshift z, the observer g-band (4770 Å)
+             probes rest-frame UV at λ_rest = 4770/(1+z) Å. A blackbody at T=tde_bb_temp_k
+             converts rest-frame g-band luminosity to observed flux via
+             KC = −2.5·log10(B_λ(λ_rest, T) / B_λ(4770 Å, T)).
+             Extinction applied at fixed 4770 Å observer-frame.
 
     A transient at redshift z with absolute magnitude M is detectable if:
         m = M + mu(z) < m_lim - A_lambda(z)
@@ -284,12 +414,14 @@ def calculate_rubin_detectable_rates(rates_vs_z, m_lim=24.5, n_z_per_bin=30, ebv
     Parameters
     ----------
     rates_vs_z  : dict   same format as BTS_calculated_rates_vs_z
-    m_lim       : float  apparent magnitude limit (default 24.5, Rubin single-visit)
+    m_lim       : float  apparent magnitude limit (default 23.5, Rubin single-visit − 1 mag margin)
     n_z_per_bin : int    quadrature points per bin (default 30)
     ebv         : float  E(B-V) for the line of sight (default 0.0 = no extinction)
                          e.g. 0.018 for COSMOS [Schlegel et al. 1998],
                               ~0.1  for a typical mid-latitude BTS-like field
-    rv          : float  R_V = A_V / E(B-V) (default 3.1, standard MW diffuse ISM)
+    rv             : float  R_V = A_V / E(B-V) (default 3.1, standard MW diffuse ISM)
+    tde_bb_temp_k  : float  Blackbody temperature for TDE K-correction (default 30 000 K).
+                            Typical ZTF TDE range: 20 000 – 50 000 K (Yao+2023).
 
     Returns
     -------
@@ -311,10 +443,23 @@ def calculate_rubin_detectable_rates(rates_vs_z, m_lim=24.5, n_z_per_bin=30, ebv
         'CCSN':   {'M_mean': -17.5, 'M_sigma': 1.5,  'lambda_rest_aa': 5500.},
         'SLSN-I': {'M_mean': -21.0, 'M_sigma': 1.0,  'lambda_rest_aa': 4000.},
         'SLSN':   {'M_mean': -21.0, 'M_sigma': 1.0,  'lambda_rest_aa': 4000.},
+        # TDE: LF from Yao+2023 (sample_logLg / _tde_lf_det_frac).
+        # M_mean/M_sigma unused; lambda_rest_aa unused (K-correction via blackbody replaces it).
         'TDE':    {'M_mean': -19.0, 'M_sigma': 1.5,  'lambda_rest_aa': 3000.},
     }
 
     a_v = rv * ebv
+
+    # TDE-specific constants: observer g-band is the reference detection wavelength.
+    # Yao+2023 LF is in rest-frame g-band (ZTF g ≈ 4720 Å); we use 4770 Å for Rubin.
+    _LAM_G_OBS  = 4770.0   # observer-frame g-band central wavelength [Å]
+    _BB_REF_VAL = _planck_lam(_LAM_G_OBS, tde_bb_temp_k)  # B_λ at rest-frame g
+    _ZP_G       = 89.75    # M_g = ZP_G − 2.5·logL_g  (Yao+2023 calibration)
+    # Extinction at fixed observer g-band for TDE (not z-dependent)
+    if ebv > 0:
+        _a_lam_tde = fitzpatrick99(np.array([_LAM_G_OBS], dtype=np.float64), a_v, rv)[0]
+    else:
+        _a_lam_tde = 0.0
     center_z = rates_vs_z['center_z']
     dz = center_z[1] - center_z[0]
     result = {'center_z': center_z, 'center_lya': rates_vs_z['center_lya']}
@@ -347,12 +492,34 @@ def calculate_rubin_detectable_rates(rates_vs_z, m_lim=24.5, n_z_per_bin=30, ebv
 
             # effective magnitude limit after extinction
             m_lim_eff = m_lim - a_lam_arr
-            frac_arr  = norm.cdf(m_lim_eff - mu_arr, loc=M_mean, scale=M_sigma)
+
+            if transient == 'TDE':
+                # Blackbody K-correction: observer g-band probes rest-frame UV at λ_rest = 4770/(1+z).
+                # Ratio B_λ(λ_rest, T) / B_λ(4770, T) tells us how many more (or fewer) photons
+                # the TDE emits at the redshifted wavelength relative to rest-frame g-band.
+                # This shifts logL_min: UV-bright (hot) TDEs are easier to detect at high z.
+                lam_rest_arr  = _LAM_G_OBS / (1.0 + z_arr)
+                bb_color      = _planck_lam(lam_rest_arr, tde_bb_temp_k) / _BB_REF_VAL
+                # Lyman continuum break: opaque below 912 Å rest-frame
+                bb_color      = np.where(lam_rest_arr >= 912.0, bb_color, 0.0)
+
+                # logL_min in rest-frame g-band: subtract log10(bb_color) to account for
+                # the extra UV flux (brighter bb_color → lower detection threshold)
+                m_lim_eff_tde = m_lim - _a_lam_tde
+                safe_color    = np.where(bb_color > 0, bb_color, 1.0)  # avoid log(0)
+                logL_min_arr  = np.where(
+                    bb_color > 0,
+                    (_ZP_G - m_lim_eff_tde + mu_arr) / 2.5 - np.log10(safe_color),
+                    np.inf,  # Lyman-break dropout: undetectable
+                )
+                frac_arr = _tde_lf_det_frac(logL_min_arr)
+            else:
+                frac_arr = norm.cdf(m_lim_eff - mu_arr, loc=M_mean, scale=M_sigma)
 
             # volume-weighted average (dV/dz; 4π sr cancels numerator/denominator)
             dVdz_arr = cosmo.differential_comoving_volume(z_arr).to(u.Gpc**3 / u.sr).value
 
-            frac_avg      = np.trapz(frac_arr * dVdz_arr, z_arr) / np.trapz(dVdz_arr, z_arr)
+            frac_avg      = np.trapezoid(frac_arr * dVdz_arr, z_arr) / np.trapezoid(dVdz_arr, z_arr)
             detectable[i] = intrinsic[i] * frac_avg
 
         result[transient] = detectable * f_sky  # scale by Rubin's sky coverage
@@ -370,7 +537,16 @@ def calculate_rubin_detectable_rates(rates_vs_z, m_lim=24.5, n_z_per_bin=30, ebv
             fracs = []
             for z in center_z:
                 mu_z = cosmo.distmod(z).value
-                fracs.append(norm.cdf(m_lim - mu_z, loc=dist['M_mean'], scale=dist['M_sigma']))
+                if transient == 'TDE':
+                    lam_rest = _LAM_G_OBS / (1.0 + z)
+                    bb_c = _planck_lam(lam_rest, tde_bb_temp_k) / _BB_REF_VAL if lam_rest >= 912.0 else 0.0
+                    if bb_c > 0:
+                        logL_min = (_ZP_G - (m_lim - _a_lam_tde) + mu_z) / 2.5 - np.log10(bb_c)
+                        fracs.append(float(_tde_lf_det_frac(np.array([logL_min]))[0]))
+                    else:
+                        fracs.append(0.0)
+                else:
+                    fracs.append(norm.cdf(m_lim - mu_z, loc=dist['M_mean'], scale=dist['M_sigma']))
             print(f"{transient:<8}  " + "  ".join(f"{f:>6.3f}" for f in fracs))
 
         print()
@@ -384,7 +560,7 @@ def calculate_rubin_detectable_rates(rates_vs_z, m_lim=24.5, n_z_per_bin=30, ebv
 
 _TOTAL_SKY_DEG2 = 41253.0  # full sky in deg²
 
-def calculate_all_catalog_rates(intrinsic_rates_vs_z, m_lim=24.5):
+def calculate_all_catalog_rates(intrinsic_rates_vs_z, m_lim=23.5):
     """
     Run calculate_rubin_detectable_rates for every catalog in catalogs_catalog.py.
 
@@ -415,6 +591,7 @@ def calculate_all_catalog_rates(intrinsic_rates_vs_z, m_lim=24.5):
         if coverage is None or ebv is None:
             print(f"  Skipping {fname}: missing coverage_deg2 or ebv")
             continue
+        coverage = float(coverage)
         f_sky = coverage / _TOTAL_SKY_DEG2
         stem  = fname.replace(".fits", "")
         print(f"{stem:<40}  {coverage:>16.4f}  {f_sky:>10.2e}  {ebv:>8.3f}")
@@ -762,3 +939,84 @@ def plot_rates_layered(intrinsic_rates, rubin_rates, catalog_rates,
 
     plt.tight_layout()
     plt.show()
+
+
+def plot_tde_rate_vs_z(
+    z_max=6.0,
+    z0rate=1e-6,
+    gamma_karmen=-0.82,
+    gamma_shankar=-1.46,
+    figsize=(10, 6),
+    logy=True,
+):
+    """
+    Plot TDE volumetric rate (Mpc⁻³ yr⁻¹) vs redshift for three models.
+
+    Models
+    ------
+    Kochanek (2016):   R(z) = R₀ × 10^(−5z/6)
+    Karmen/Illustris:  R(z) = A·exp(γ(1+z)),  γ = −0.82
+    Karmen/Shankar:    R(z) = A·exp(γ(1+z)),  γ = −1.46
+
+    All normalised to R₀ = z0rate at z=0. Karmen/Illustris (γ=−0.82) is
+    used for all rate calculations beyond this figure.
+
+    Parameters
+    ----------
+    z_max : float
+        Maximum redshift. Default: 6.
+    z0rate : float
+        Local (z=0) TDE volumetric rate in Mpc⁻³ yr⁻¹. Default: 1e-6.
+    gamma_karmen : float
+        γ for Karmen/Illustris. Default: -0.82.
+    gamma_shankar : float
+        γ for Karmen/Shankar. Default: -1.46.
+    figsize : tuple
+        Figure size. Default: (10, 6).
+    logy : bool
+        Log-scale y-axis. Default: True.
+
+    Returns
+    -------
+    fig, ax : matplotlib Figure and Axes
+    """
+    z = np.linspace(0, z_max, 500)
+
+    # Kochanek (2016): R(z) = R0 * 10^(-5z/6)
+    rate_kochanek = z0rate * 10 ** (-5 * z / 6)
+
+    # Karmen/Illustris: R(z) = A * exp(gamma*(1+z)), normalised to R0 at z=0
+    A_illustris = z0rate / np.exp(gamma_karmen * (1 + 0))
+    rate_karmen = A_illustris * np.exp(gamma_karmen * (1 + z))
+
+    # Karmen/Shankar: same form, steeper slope
+    A_shankar = z0rate / np.exp(gamma_shankar * (1 + 0))
+    rate_shankar = A_shankar * np.exp(gamma_shankar * (1 + z))
+
+    tde_color = TRANSIENT_COLORS['TDE']
+
+    fig, ax = plt.subplots(figsize=figsize)
+
+    ax.plot(z, rate_kochanek, color=tde_color, lw=2.5, ls='-',
+            label='Kochanek (2016):  $R(z) = R_0 \\cdot 10^{-5z/6}$')
+    ax.plot(z, rate_karmen, color=tde_color, lw=2.5, ls='--',
+            label=f'Karmen/Illustris:  $R(z) = A\\,e^{{\\gamma(1+z)}},\\ \\gamma={gamma_karmen}$')
+    ax.plot(z, rate_shankar, color=tde_color, lw=2.5, ls=':',
+            label=f'Karmen/Shankar:  $R(z) = A\\,e^{{\\gamma(1+z)}},\\ \\gamma={gamma_shankar}$')
+
+    ax.axvline(0, color='gray', lw=1, ls=':', alpha=0.6)
+    ax.set_xlabel('Redshift $z$', fontsize=16)
+    ax.set_ylabel(r'TDE rate (Mpc$^{-3}$ yr$^{-1}$)', fontsize=16)
+    ax.set_title(
+        f'TDE volumetric rate vs redshift  ($R_0 = {z0rate:.0e}$ Mpc$^{{-3}}$ yr$^{{-1}}$)',
+        fontsize=17,
+    )
+    ax.set_xlim(0, z_max)
+    if logy:
+        ax.set_yscale('log')
+    ax.legend(fontsize=13)
+    ax.tick_params(labelsize=13)
+    plt.tight_layout()
+    plt.show()
+
+    return fig, ax

@@ -7,9 +7,9 @@ catalogs = {
         "ebv": 0.018,  # Schlegel, Finkbeiner & Davis 1998
         "global_ra_unc_mas" : 0.35, #https://arxiv.org/pdf/2506.03243 pg 3
         "global_dec_unc_mas" : 6,
-        "z_max": 14.1049,
-        "z_median": 1.1488,
-        "number_objects": 570491,
+        "z_max": 13.9,
+        "z_median": 1.2,
+        "number_objects": 556103,
     },
     "CLAUDS_SourceExtractor_COSMOS_cut.fits": {
         "link": 'https://www.clauds.net/available-data',
@@ -113,7 +113,7 @@ catalogs = {
         "star_locations": [(34.3, -5.2), (53.1, -27.9)],  # UDS and CDFS/ECDFS field centres
         "ra_range": [34.2, 53.5],
         "dec_range": [-28, -5],
-        "coverage_deg2": "420", # not accurate bc there is spotty coverage within ra/dec range                                                                                                                                                               
+        "coverage_deg2": 420, # not accurate bc there is spotty coverage within ra/dec range                                                                                                                                                               
         "ebv": 0.008,  # Schlegel 1998                                                                                                                                                                          
         "global_ra_unc_mas": None,                                                                                                                                                            
         "global_dec_unc_mas": None,                                                                                                                                                           

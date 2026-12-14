@@ -14,6 +14,52 @@ from matplotlib.ticker import ScalarFormatter
 # ── Transient characteristics and SED simulation ────────────────────────────────────────────────
 
 
+def sim_blackbody(temperature_k, redshift, wavelengths_ang=None,
+                  solid_angle_sr=np.pi, apply_igm=True):
+    """
+    Compute a redshifted blackbody SED as F_λ [erg/s/cm²/Å].
+
+    Parameters
+    ----------
+    temperature_k : float
+        Blackbody temperature in Kelvin.
+    redshift : float
+        Source redshift.
+    wavelengths_ang : array-like or None
+        Rest-frame wavelength grid in Å. Default: np.linspace(500, 15000, 1000).
+    solid_angle_sr : float
+        Solid angle in steradians. Default π sr corresponds to F_λ = π B_λ
+        (hemisphere emission). For a source of radius R at luminosity distance
+        d_L use np.pi * (R / d_L)**2.
+    apply_igm : bool
+        Apply Madau (1995) IGM Lyman-alpha forest absorption. Default: True.
+
+    Returns
+    -------
+    obs_wave_ang : np.ndarray
+        Observer-frame wavelengths in Å.
+    f_lambda : np.ndarray
+        F_λ in erg/s/cm²/Å.
+    """
+    if wavelengths_ang is None:
+        wavelengths_ang = np.linspace(500, 15000, 1000)
+    wavelengths_rest = np.asarray(wavelengths_ang) * u.AA
+
+    bb = BlackBody(temperature=temperature_k * u.K)
+    b_nu = bb(wavelengths_rest)
+    radiance_unit = u.erg / (u.cm**2 * u.s * u.AA * u.sr)
+    b_lambda = b_nu.to(radiance_unit, equivalencies=u.spectral_density(wavelengths_rest))
+
+    f_lambda = (b_lambda * solid_angle_sr * u.sr) / (1 + redshift)
+    obs_wave = (wavelengths_rest * (1 + redshift)).value
+
+    if apply_igm and redshift > 0:
+        igm_trans = igm_laf_transmission(obs_wave, redshift)
+        f_lambda = f_lambda * igm_trans
+
+    return obs_wave, f_lambda.value
+
+
 def plot_blackbody_sed_with_filters(temperature_k, redshifts, solid_angle_sr=np.pi,
                               ebv=0.1, rv=3.1, apply_igm=True):
     """
@@ -41,8 +87,6 @@ def plot_blackbody_sed_with_filters(temperature_k, redshifts, solid_angle_sr=np.
         tau = 0.0036 * (lambda_obs / 1216)^3.46.
     """
     fig, ax = plt.subplots(figsize=(12, 8))
-    bb = BlackBody(temperature=temperature_k * u.K)
-    wavelengths_rest = np.linspace(500, 15000, 1000) * u.AA
 
     # 1. Rubin Filter Regions plot in background
     rubin_filters = {
@@ -63,39 +107,30 @@ def plot_blackbody_sed_with_filters(temperature_k, redshifts, solid_angle_sr=np.
 
     # 3. Plot the SED for each redshift
     for redshift, color in zip(redshifts, colors):
-        b_nu = bb(wavelengths_rest)
-        radiance_unit = u.erg / (u.cm**2 * u.s * u.AA * u.sr)
-        b_lambda = b_nu.to(radiance_unit, equivalencies=u.spectral_density(wavelengths_rest))
-
-        # Integrate over solid angle to get spectral flux density F_λ [erg/s/cm²/Å]
-        f_lambda = b_lambda * solid_angle_sr * u.sr
-
-        obs_w = wavelengths_rest * (1 + redshift)
-        obs_f = f_lambda / (1 + redshift)
+        obs_w, obs_f = sim_blackbody(
+            temperature_k, redshift,
+            solid_angle_sr=solid_angle_sr,
+            apply_igm=apply_igm,
+        )
 
         # MW foreground dust extinction (applied at observed wavelengths)
         if ebv > 0:
             a_v = rv * ebv
-            a_lam = fitzpatrick99(obs_w.value.astype(np.float64), a_v, rv)
+            a_lam = fitzpatrick99(obs_w.astype(np.float64), a_v, rv)
             obs_f = obs_f * 10**(-0.4 * a_lam)
 
-        # IGM Lyman-alpha forest absorption
-        if apply_igm and redshift > 0:
-            igm_trans = igm_laf_transmission(obs_w.value, redshift)
-            obs_f = obs_f * igm_trans
-
-        ax.plot(obs_w.value, obs_f.value, label=f'z = {redshift}', color=color, lw=3)
+        ax.plot(obs_w, obs_f, label=f'z = {redshift}', color=color, lw=3)
 
     # Formatting
     ax.set_xlabel('Observed Wavelength (Å)', fontsize=14)
     ax.set_ylabel(r'Spectral Flux Density $F_\lambda$ ($erg/s/cm^2/\AA$)', fontsize=14)
     igm_label = ' + IGM Lyα Forest' if apply_igm else ''
     ax.set_title(f'Blackbody SED ({temperature_k} K) Redshifted through Rubin Bands{igm_label}', fontsize=16, pad=25)
-    
+
     # Force Scientific Notation
     ax.yaxis.set_major_formatter(ScalarFormatter(useMathText=True))
     ax.ticklabel_format(style='sci', axis='y', scilimits=(0,0))
-    
+
     ax.legend(loc='upper right', frameon=True, fontsize=12)
     ax.set_xlim(1000, 12000)
     ax.set_ylim(0, None)

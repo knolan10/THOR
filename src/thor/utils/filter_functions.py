@@ -567,6 +567,10 @@ def _crossmatch_prost(ra_list, dec_list, name_list, fits_files, catalog_path, pr
     if not prost_keys:
         raise ValueError("No catalogs could be registered for prost (missing redshift columns?).")
 
+    if len(name_list) == 0:
+        print("Prost: 0 transients to associate — skipping.")
+        return pd.DataFrame()
+
     if priors is None:
         priors = {"offset": uniform(loc=0, scale=10)}
     if likes is None:
@@ -578,6 +582,8 @@ def _crossmatch_prost(ra_list, dec_list, name_list, fits_files, catalog_path, pr
         'dec':  dec_list,
     })
 
+    # parallel=False: worker processes spawned by ProcessPoolExecutor don't
+    # inherit the in-process catalog registrations made by register_local_catalog.
     results = associate_sample(
         transient_catalog,
         priors=priors,
@@ -586,6 +592,7 @@ def _crossmatch_prost(ra_list, dec_list, name_list, fits_files, catalog_path, pr
         name_col='name',
         coord_cols=('ra', 'dec'),
         save=False,
+        parallel=False,
     )
 
     confident = results[results['host_total_posterior'] > 0.3]
@@ -600,18 +607,68 @@ def _crossmatch_prost(ra_list, dec_list, name_list, fits_files, catalog_path, pr
     return results
 
 
+_CATALOG_GROUPS = {
+    "ASTRODEEP": "ASTRODEEP",
+    "CLAUDS": "CLAUDS",
+    "COSMOS2025": "COSMOS2025",
+}
+_CATALOG_COLORS = {
+    "ASTRODEEP": "#4477AA",
+    "CLAUDS": "#EE6677",
+    "COSMOS2025": "#228833",
+}
+
+
+def _resolve_catalog_path(catalog_path: str | Path | None) -> Path:
+    if catalog_path is None:
+        return Path(__file__).resolve().parents[3] / "data" / "catalogs"
+    return Path(catalog_path)
+
+
+def _load_redshifts(catalog_path: Path, z_range: tuple[float, float]) -> dict[str, np.ndarray]:
+    """Return dict mapping group name → combined valid-z array, skipping SPECZ files."""
+    fits_files = sorted(f for f in os.listdir(catalog_path) if f.endswith(".fits"))
+    if not fits_files:
+        raise FileNotFoundError(f"No .fits files found in {catalog_path}")
+
+    grouped: dict[str, list[np.ndarray]] = {g: [] for g in _CATALOG_GROUPS}
+    for fname in fits_files:
+        group = next((g for g in _CATALOG_GROUPS if fname.startswith(g)), None)
+        if group is None:
+            continue  # skip SPECZ and anything else not in the three groups
+        with fits.open(catalog_path / fname) as hdul:
+            data = hdul[1].data
+            cols = [c.name.lower() for c in hdul[1].columns]
+        if "zspec" in cols:
+            zspec = data["zspec"].astype(float)
+            zphot = data["zphot"].astype(float)
+            z = np.where(zspec > 0, zspec, zphot)
+        else:
+            z = data["z"].astype(float)
+        valid = np.isfinite(z) & (z >= z_range[0]) & (z <= z_range[1])
+        grouped[group].append(z[valid])
+
+    return {
+        g: np.concatenate(arrs) if arrs else np.array([])
+        for g, arrs in grouped.items()
+        if arrs
+    }
+
+
 def plot_redshift_histogram(
     catalog_path: str | Path | None = None,
     z_bins: int | np.ndarray = 100,
     z_range: tuple[float, float] = (0.0, 8.0),
+    z_max: float | None = None,
     ax: "plt.Axes | None" = None,
 ) -> "plt.Axes":
     """
-    Plot a stacked histogram of galaxy counts as a function of redshift, with
-    each catalog drawn in a distinct color.
+    Plot a stacked histogram of galaxy counts as a function of redshift.
 
-    For ASTRODEEP catalogs the best available redshift is used: ``zspec`` when
-    valid (> 0), otherwise ``zphot``.  All other catalogs use the ``z`` column.
+    Files are grouped by catalog family (ASTRODEEP, CLAUDS, COSMOS2025); all
+    fields within the same family are merged into one color.  SPECZ files are
+    skipped.  For ASTRODEEP, ``zspec`` is used when valid (> 0), else ``zphot``.
+    All other catalogs use the ``z`` column.
 
     Parameters
     ----------
@@ -622,6 +679,8 @@ def plot_redshift_histogram(
         Number of bins or explicit bin edges passed to ``plt.hist``. Default 100.
     z_range : (float, float)
         (z_min, z_max) range for the histogram. Default (0.0, 8.0).
+    z_max : float, optional
+        Override the upper redshift limit.  Shorthand for setting ``z_range[1]``.
     ax : matplotlib Axes, optional
         Axes to draw on.  A new figure is created when *None* (default).
 
@@ -629,55 +688,110 @@ def plot_redshift_histogram(
     -------
     matplotlib.axes.Axes
     """
-    if catalog_path is None:
-        catalog_path = Path(__file__).resolve().parents[3] / "data" / "catalogs"
-    catalog_path = Path(catalog_path)
-
-    fits_files = sorted(f for f in os.listdir(catalog_path) if f.endswith(".fits"))
-    if not fits_files:
-        raise FileNotFoundError(f"No .fits files found in {catalog_path}")
-
-    # Collect redshifts per catalog
-    labels, z_arrays = [], []
-    for fname in fits_files:
-        with fits.open(catalog_path / fname) as hdul:
-            data = hdul[1].data
-            cols = [c.name.lower() for c in hdul[1].columns]
-
-        if "zspec" in cols:
-            zspec = data["zspec"].astype(float)
-            zphot = data["zphot"].astype(float)
-            z = np.where(zspec > 0, zspec, zphot)
-        else:
-            z = data["z"].astype(float)
-
-        valid = np.isfinite(z) & (z >= z_range[0]) & (z <= z_range[1])
-        labels.append(fname.replace("_cut.fits", ""))
-        z_arrays.append(z[valid])
+    if z_max is not None:
+        z_range = (z_range[0], z_max)
+    catalog_path = _resolve_catalog_path(catalog_path)
+    grouped_z = _load_redshifts(catalog_path, z_range)
 
     if ax is None:
-        _, ax = plt.subplots(figsize=(12, 5))
+        _, ax = plt.subplots(figsize=(6, 5))
 
-    colors = plt.cm.tab10(np.linspace(0, 1, len(labels)))
+    groups = list(grouped_z.keys())
     ax.hist(
-        z_arrays,
+        [grouped_z[g] for g in groups],
         bins=z_bins,
         range=z_range,
         stacked=True,
-        label=labels,
-        color=colors,
+        label=groups,
+        color=[_CATALOG_COLORS[g] for g in groups],
         edgecolor="none",
         alpha=0.85,
     )
 
     ax.set_yscale("log")
-    ax.set_xlabel("Redshift $z$", fontsize=20)
-    ax.set_ylabel("Galaxy count", fontsize=20)
-    ax.set_title("Galaxy count vs. redshift by catalog", fontsize=22)
+    ax.set_xlabel("Redshift $z$", fontsize=26)
+    ax.set_ylabel("Galaxy count", fontsize=26)
+    ax.set_title("Galaxy count vs. redshift by catalog", fontsize=28)
     ax.tick_params(labelsize=16)
-    ax.legend(fontsize=14, loc="upper left", bbox_to_anchor=(1, 1), framealpha=0.7)
+    ax.legend(fontsize=14, loc="upper right", framealpha=0.7)
     ax.set_xlim(z_range)
     plt.tight_layout()
     plt.show()
     return ax
+
+
+def plot_luminosity_mass_distribution(
+    catalog_path: str | Path | None = None,
+) -> tuple["plt.Figure", np.ndarray]:
+    """
+    Two-panel figure showing galaxy luminosity and stellar mass from COSMOS2025.
+
+    Left panel  : 2-D hexbin of redshift vs. absolute r-band magnitude (``mabs_r``),
+                  representing the redshift–luminosity parameter space.
+    Right panel : Histogram of log10 stellar mass (``mass_med``) split by redshift
+                  slice, showing the mass distribution sampled by the catalog.
+
+    Sentinel values (``mabs_r < -40``, ``mass_med < 0``) are masked out.
+
+    Parameters
+    ----------
+    catalog_path : str or Path, optional
+        Directory containing the ``.fits`` catalogs.  Defaults to
+        ``data/catalogs/`` at the repo root.
+
+    Returns
+    -------
+    fig, axes : (Figure, ndarray of Axes)
+    """
+    catalog_path = _resolve_catalog_path(catalog_path)
+
+    with fits.open(catalog_path / "COSMOS2025_cut.fits") as hdul:
+        data = hdul[1].data
+    z = data["z"].astype(float)
+    mabs_r = data["mabs_r"].astype(float)
+    mass = data["mass_med"].astype(float)
+
+    # mask sentinels
+    good = np.isfinite(z) & np.isfinite(mabs_r) & np.isfinite(mass) & (z > 0) & (z < 10) & (mabs_r > -40) & (mass > 0)
+    z, mabs_r, mass = z[good], mabs_r[good], mass[good]
+
+    fig, axes = plt.subplots(1, 2, figsize=(16, 6))
+
+    # --- left: z vs mabs_r hexbin ---
+    ax = axes[0]
+    hb = ax.hexbin(z, mabs_r, gridsize=80, cmap="viridis", mincnt=1, bins="log")
+    fig.colorbar(hb, ax=ax, label="log$_{10}$(count)")
+    ax.set_xlabel("Redshift $z$", fontsize=18)
+    ax.set_ylabel("Absolute $r$-band magnitude $M_r$", fontsize=18)
+    ax.set_title("Redshift vs. Luminosity (COSMOS2025)", fontsize=18)
+    ax.tick_params(labelsize=14)
+    ax.invert_yaxis()
+
+    # --- right: stellar mass histogram by redshift slice ---
+    ax = axes[1]
+    z_slices = [(0, 1), (1, 2), (2, 4), (4, 10)]
+    slice_colors = ["#4477AA", "#228833", "#EE6677", "#AA3377"]
+    mass_bins = np.linspace(5, 13, 60)
+    for (zlo, zhi), col in zip(z_slices, slice_colors):
+        sel = (z >= zlo) & (z < zhi)
+        ax.hist(
+            mass[sel],
+            bins=mass_bins,
+            histtype="stepfilled",
+            alpha=0.5,
+            color=col,
+            label=f"$z$ = {zlo}–{zhi}",
+        )
+        ax.hist(mass[sel], bins=mass_bins, histtype="step", linewidth=1.2, color=col)
+
+    ax.set_yscale("log")
+    ax.set_xlabel(r"$\log_{10}(M_\star / M_\odot)$", fontsize=18)
+    ax.set_ylabel("Galaxy count", fontsize=18)
+    ax.set_title("Stellar Mass Distribution (COSMOS2025)", fontsize=18)
+    ax.tick_params(labelsize=14)
+    ax.legend(fontsize=13)
+
+    plt.tight_layout()
+    plt.show()
+    return fig, axes
 

@@ -4,6 +4,7 @@ bilby
 extinction
 lightcurvelynx
 matplotlib
+notebook
 numpy
 astro-otter
 astro-prost

@@ -147,6 +147,9 @@ def _print_match_report(crossmatched_objects):
 
 
 def _print_prost_report(results_df):
+    if results_df.empty:
+        print("\nMatched Object IDs: 0")
+        return
     matched = results_df[results_df['best_cat'].notna()]
     n = len(matched)
     print(f"\nMatched Object IDs: {n}")
@@ -448,7 +451,7 @@ def main():
             out_file = out_dir / f"crossmatch_candidates_{timestamp}.csv"
             crossmatched_objects.to_csv(out_file, index=False)
             print(f"\nSaved {len(crossmatched_objects):,} prost results to {out_file}")
-        if args.scan:
+        if args.scan and not crossmatched_objects.empty:
             _launch_scan_notebook(crossmatched_objects['name'].tolist())
         return
 
