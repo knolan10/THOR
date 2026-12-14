@@ -53,6 +53,8 @@ def main():
         save=False,
     )
 
+    print(f"Fetched {len(alerts):,} alerts.")
+
     if not alerts:
         print("No alerts returned.")
         return

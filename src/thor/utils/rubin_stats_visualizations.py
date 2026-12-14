@@ -187,7 +187,7 @@ def _draw_ddf_markers(ax, mollweide=True):
                    edgecolors="white", linewidths=0.9, alpha=1.0, zorder=4)
         offset = _DDF_LABEL_OFFSETS.get(name, (6, 4))
         ax.annotate(name, (x, y), textcoords="offset points", xytext=offset,
-                    color="white", fontsize=17, fontweight="bold", alpha=0.9, zorder=3)
+                    color="white", fontsize=14, fontweight="bold", alpha=0.9, zorder=3)
 
 
 def _save_plot(fig, title=None):
@@ -201,10 +201,20 @@ def _save_plot(fig, title=None):
     print(f"Saved plot to {path}")
 
 
-_CAT_COLORS = [
-    "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
-    "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf",
-]
+_FAMILY_COLORS = {
+    "ASTRODEEP": "#4477AA",
+    "CLAUDS":    "#EE6677",
+    "COSMOS2025":"#228833",
+}
+_FAMILY_PREFIXES = list(_FAMILY_COLORS.keys())
+
+
+def _catalog_family(name: str) -> str | None:
+    """Return the catalog family name (ASTRODEEP/CLAUDS/COSMOS2025) or None for unknowns."""
+    for prefix in _FAMILY_PREFIXES:
+        if name.startswith(prefix):
+            return prefix
+    return None
 
 
 _OVERLAP_DEG = 5.0        # catalogs within this separation (deg) are considered overlapping
@@ -213,6 +223,10 @@ _STAR_OFFSET_RAD = np.radians(2.5)  # horizontal nudge per slot in Mollweide x
 
 def _draw_catalog_footprints(ax, plot_catalogs, catalog_path=None, mollweide=True):
     """Overlay catalog sky-coverage footprints as filled polygons or stars.
+
+    Catalogs are grouped by family (ASTRODEEP, CLAUDS, COSMOS2025); all fields
+    within a family share one color and appear once in the legend.  SPECZ and
+    unrecognised catalogs are skipped.
 
     Parameters
     ----------
@@ -232,20 +246,25 @@ def _draw_catalog_footprints(ax, plot_catalogs, catalog_path=None, mollweide=Tru
 
     rect_entries = []  # (ra_min, ra_max, dec_min, dec_max, color, label)
     star_entries = []  # (cx_deg, cy_deg, color, label)
+    seen_families: set[str] = set()
 
-    for i, name in enumerate(names):
+    for name in names:
+        family = _catalog_family(name)
+        if family is None:
+            continue  # skip SPECZ and anything unrecognised
         if name not in _catalog_meta:
             continue
         meta = _catalog_meta[name]
         ra_min, ra_max = meta["ra_range"]
         dec_min, dec_max = meta["dec_range"]
-        color = meta.get("color") or _CAT_COLORS[i % len(_CAT_COLORS)]
-        label = name.replace("_cut.fits", "")
+        color = _FAMILY_COLORS[family]
+        label = family if family not in seen_families else "_nolegend_"
+        seen_families.add(family)
         # explicit star_locations overrides the area threshold
         if "star_locations" in meta:
             for loc_ra, loc_dec in meta["star_locations"]:
                 star_entries.append((loc_ra, loc_dec, color, label))
-                label = "_nolegend_"  # only add legend entry for first location
+                label = "_nolegend_"
         elif (ra_max - ra_min) * (dec_max - dec_min) < 5:
             star_entries.append(((ra_min + ra_max) / 2, (dec_min + dec_max) / 2, color, label))
         else:
@@ -269,8 +288,9 @@ def _draw_catalog_footprints(ax, plot_catalogs, catalog_path=None, mollweide=Tru
             y = np.radians(poly_dec)
         else:
             x, y = poly_ra, poly_dec
-        ax.fill(x, y, alpha=0.25, color=color, zorder=2)
-        ax.plot(x, y, alpha=0.8, color=color, linewidth=1.5, label=label, zorder=3)
+        ax.fill(x, y, alpha=0.25, color=color, zorder=8)
+        ax.plot(x, y, alpha=0.9, color="white", linewidth=3.0, zorder=9)
+        ax.plot(x, y, alpha=0.8, color=color, linewidth=1.5, label=label, zorder=10)
 
     # group overlapping stars and nudge them apart
     used = [False] * len(star_entries)
@@ -302,8 +322,8 @@ def _draw_catalog_footprints(ax, plot_catalogs, catalog_path=None, mollweide=Tru
             else:
                 cx = cx_deg + (k - (n - 1) / 2) * np.degrees(_STAR_OFFSET_RAD)
                 cy = cy_deg
-            ax.scatter(cx, cy, s=150, marker="*", color=color, label=label,
-                       alpha=0.9, zorder=4, linewidths=0)
+            ax.scatter(cx, cy, s=550, marker="*", facecolors="none", label=label,
+                       alpha=0.9, zorder=7, edgecolors=color, linewidths=2.0)
 
 
 def plot_skymap(alerts=None, ra=None, dec=None, title=None, heatmap=False, bin_size_deg=3.5,
@@ -392,11 +412,11 @@ def plot_skymap(alerts=None, ra=None, dec=None, title=None, heatmap=False, bin_s
             _draw_catalog_footprints(ax_sky, plot_catalogs, catalog_path, mollweide=True)
             handles, labels = ax_sky.get_legend_handles_labels()
             if handles:
-                leg = ax_sky.legend(handles, labels, loc="upper left",
-                                    bbox_to_anchor=(1.02, 1), borderaxespad=0,
-                                    framealpha=0.4, labelcolor="#aaaaaa",
+                leg = ax_sky.legend(handles, labels, loc="upper right",
+                                    bbox_to_anchor=(1.0, 1.05),
+                                    framealpha=0.85, labelcolor="#aaaaaa",
                                     facecolor="#1a1a2e", edgecolor="#555555",
-                                    fontsize=11, title="Catalogs", title_fontsize=12)
+                                    fontsize=18, title="Catalogs", title_fontsize=20)
                 leg.get_title().set_color("#aaaaaa")
 
         if plot_ddf:
@@ -413,7 +433,7 @@ def plot_skymap(alerts=None, ra=None, dec=None, title=None, heatmap=False, bin_s
             hours = int(ra_d / 15)
             ax_sky.annotate(f"{hours}h", (-ra_r, label_y), ha="center", va="bottom",
                             color="#bbbbbb", fontsize=17, zorder=5)
-        ax_sky.grid(True, alpha=0.3, color="white", linewidth=0.65)
+        ax_sky.grid(True, alpha=0.12, color="white", linewidth=0.65)
         default_title = (
             "Catalog coverage skymap" if (alerts is None and ra is None)
             else f"Object density heatmap  ({bin_size_deg}° bins)"

@@ -1,5 +1,6 @@
 import redback
 import os
+import numpy as np
 import matplotlib.pyplot as plt
 
 VALID_SOURCES = ('otter', 'oac_tde', 'oac_sn', 'fink_tde', 'fink_sn')
@@ -14,17 +15,17 @@ BAND_COLORS = {
     'lssti': 'darkorange',
     'lsstz': 'firebrick',
     'lssty': 'saddlebrown',
-    # ZTF
-    'ztfg': 'forestgreen',
-    'ztfr': 'tomato',
-    'ztfi': 'darkorange',
-    # Swift/UVOT
-    'W2': 'darkviolet',
-    'M2': 'blueviolet',
-    'W1': 'mediumslateblue',
-    'U':  'slateblue',
-    'B':  'royalblue',
-    'V':  'yellowgreen',
+    # ZTF (both prefixed and bare names used by different redback versions)
+    'ztfg': 'forestgreen', 'g': 'forestgreen',
+    'ztfr': 'crimson',     'r': 'crimson',
+    'ztfi': 'darkorange',  'i': 'darkorange',
+    # Swift/UVOT (both short and full names used by different redback versions)
+    'W2': 'darkviolet',   'UVW2': 'darkviolet',
+    'M2': 'blueviolet',   'UVM2': 'blueviolet',
+    'W1': 'mediumslateblue', 'UVW1': 'mediumslateblue',
+    'U':  'slateblue',    'UVU':  'slateblue',
+    'B':  'royalblue',    'UVB':  'royalblue',
+    'V':  'yellowgreen',  'UVV':  'yellowgreen',
     # Johnson-Cousins
     'Uj': 'violet',
     'Bj': 'royalblue',
@@ -132,14 +133,19 @@ def create_redback_transient(object_name, data_source, data,
         os.chdir(outdir)
     try:
         if data_source == 'otter':
-            return redback.tde.TDE.from_otter(
+            transient = redback.tde.TDE.from_otter(
                 name=object_name, data_mode=data_mode, active_bands=bands)
         elif data_source in ('oac_tde', 'fink_tde'):
-            return redback.tde.TDE.from_open_access_catalogue(
+            transient = redback.tde.TDE.from_open_access_catalogue(
                 name=object_name, data_mode=data_mode, active_bands=bands)
         elif data_source in ('oac_sn', 'fink_sn'):
-            return redback.supernova.Supernova.from_open_access_catalogue(
+            transient = redback.supernova.Supernova.from_open_access_catalogue(
                 name=object_name, data_mode=data_mode, active_bands=bands)
+        # Redback stores outdir as a relative path; make it absolute so that
+        # plot_data() and fit_redback_model() work after CWD is restored.
+        if hasattr(transient, 'outdir'):
+            transient.outdir = os.path.abspath(transient.outdir)
+        return transient
     finally:
         os.chdir(_original_cwd)
 
@@ -306,6 +312,8 @@ def load_redback_result(
     data_dir=None,
     random_models=100,
     plot=False,
+    extension='json',
+    l0_scale=None,
 ):
     """
     Load a saved redback result from disk and optionally plot the lightcurve.
@@ -334,18 +342,36 @@ def load_redback_result(
         Number of posterior draws to overplot. Default: 100.
     plot : bool
         If True, plot the lightcurve with posterior draws. Default: False.
+    l0_scale : float or None
+        Multiplicative factor applied to the peak luminosity in the posterior.
+        Scales the entire posterior distribution, not just the median, so all
+        downstream uses (plots, RubinSimulator) see the rescaled luminosity.
+        Handles both 'l0' and 'log10_l0' column names automatically.
+        None leaves the posterior unchanged. Default: None.
 
     Returns
     -------
     result : redback result
-        The loaded result object.
+        The loaded result object (posterior scaled if l0_scale is given).
     transient : redback transient
         The recreated transient object.
     """
+    import numpy as np
+
     result = redback.result.read_in_result(
         outdir=f'{base_dir}/{name}/{model}',
         label=f'{name}_nlive{nlive}',
+        extension=extension,
     )
+
+    if l0_scale is not None:
+        result.posterior = result.posterior.copy()
+        if 'log10_l0' in result.posterior.columns:
+            result.posterior['log10_l0'] += np.log10(l0_scale)
+        elif 'l0' in result.posterior.columns:
+            result.posterior['l0'] *= l0_scale
+        else:
+            raise ValueError("l0_scale given but posterior has neither 'l0' nor 'log10_l0' column.")
 
     if data_dir is None:
         data_dir = os.path.dirname(os.path.abspath(base_dir))
@@ -380,252 +406,6 @@ def load_redback_result(
 plot_redback_result = load_redback_result
 
 
-def plot_lsst_projection(
-    result,
-    transient,
-    name,
-    model,
-    model_func=None,
-    redshift=None,
-    n_draws=200,
-    n_times=400,
-    figsize=(10, 5),
-    plot_magnitude=True,
-):
-    """
-    Plot posterior-predictive lightcurves projected onto all LSST ugrizy bands.
-
-    Parameters
-    ----------
-    result : redback result
-        Loaded result object (e.g. from plot_redback_result).
-    transient : redback transient
-        Transient object (used to set the time axis range).
-    name : str
-        Transient name — used in the plot title.
-    model : str
-        Redback model name — used in the plot title.
-    model_func : callable or None
-        The model function. If None, looked up from redback.model_library.
-    redshift : float or None
-        Redshift to use for all draws. If None, the fitted redshift from each
-        posterior sample is used.
-    n_draws : int
-        Number of posterior draws. Default: 200.
-    n_times : int
-        Number of time grid points. Default: 400.
-    figsize : tuple
-        Figure size. Default: (10, 5).
-    plot_magnitude : bool
-        If True (default), plot AB magnitude with brighter values higher.
-        If False, plot flux density in mJy.
-
-    Returns
-    -------
-    fig, ax : matplotlib Figure and Axes
-    """
-    import numpy as np
-
-    lsst_bands  = ['lsstu', 'lsstg', 'lsstr', 'lssti', 'lsstz', 'lssty']
-    lsst_labels = ['u', 'g', 'r', 'i', 'z', 'y']
-    lsst_colors = [BAND_COLORS[b] for b in lsst_bands]
-    lsst_freqs  = dict(zip(lsst_bands, redback.utils.bands_to_frequency(lsst_bands)))
-
-    if model_func is None:
-        model_func = redback.model_library.all_models_dict[model]
-
-    times = np.linspace(transient.x.min(), transient.x.max(), n_times)
-
-    param_cols = [c for c in result.posterior.columns if c not in ('log_likelihood', 'log_prior')]
-    samples = result.posterior[param_cols].sample(n_draws, replace=True).reset_index(drop=True)
-
-    fig, ax = plt.subplots(figsize=figsize)
-
-    for band, label, color in zip(lsst_bands, lsst_labels, lsst_colors):
-        freqs = np.full(len(times), lsst_freqs[band])
-
-        draws = []
-        for _, row in samples.iterrows():
-            params = row.to_dict()
-            if redshift is not None:
-                params['redshift'] = redshift
-            try:
-                draws.append(model_func(times, **params, frequency=freqs, output_format='flux_density'))
-            except ValueError:
-                break
-        else:
-            draws = np.array(draws)
-            if plot_magnitude:
-                with np.errstate(divide='ignore', invalid='ignore'):
-                    draws = -2.5 * np.log10(draws * 1e-3 / 3631.0)
-            median = np.median(draws, axis=0)
-            lo, hi = np.percentile(draws, [16, 84], axis=0)
-            ax.fill_between(times, lo, hi, alpha=0.2, color=color)
-            ax.plot(times, median, color=color, lw=1.5, label=f'LSST {label}')
-            continue
-
-        print(f'Skipping LSST {label} ({band}): outside model wavelength range')
-
-    z_label = f'z = {redshift}' if redshift is not None else 'fitted z'
-    ax.set_xlabel('Observer-frame time (days)', fontsize=13)
-    if plot_magnitude:
-        ax.set_ylabel('AB magnitude', fontsize=13)
-        ax.invert_yaxis()
-    else:
-        ax.set_ylabel('Flux density (mJy)', fontsize=13)
-    ax.set_title(f'{name} — {model} projected onto LSST ugrizy ({z_label})', fontsize=14)
-    ax.legend(fontsize=12)
-    plt.tight_layout()
-    plt.show()
-
-    return fig, ax
-
-
-def plot_redshift_evolution(
-    result,
-    name,
-    model,
-    model_func=None,
-    model_kwargs=None,
-    transient=None,
-    times=None,
-    redshifts=None,
-    figsize=(15, 8),
-):
-    """
-    Plot LSST ugrizy absolute-magnitude lightcurves across a range of redshifts
-    using the median posterior parameters from a fitted result.
-
-    Parameters
-    ----------
-    result : redback result
-        Loaded result object.
-    name : str
-        Transient name — used in the plot title.
-    model : str
-        Redback model name — used in the plot title.
-    model_func : callable or None
-        The model function. If None, looked up from redback.model_library.
-    model_kwargs : dict or None
-        Extra kwargs forwarded to the model (e.g. {'sncosmo_model': 'salt2'}).
-        If None, uses result.model_kwargs with output_format and frequency removed.
-    transient : redback transient or None
-        If provided, the time axis is set from transient.x.min()/max().
-        Takes precedence over the `times` default but not an explicit `times` argument.
-    times : array-like or None
-        Observer-frame time grid in days. If None and transient is provided, uses
-        transient data range. If both are None, defaults to np.linspace(0, 300, 500).
-    redshifts : list of (float, linestyle) or None
-        Redshift/linestyle pairs to overplot per band. Default:
-        [(0.1, '-'), (0.5, '--'), (1.0, '-.'), (2.0, ':'), (3.0, (0, (3, 1, 1, 1)))].
-    figsize : tuple
-        Figure size. Default: (15, 8).
-
-    Returns
-    -------
-    fig, axes : matplotlib Figure and axes array (2x3)
-    """
-    import numpy as np
-    from astropy.cosmology import Planck18 as cosmo
-
-    if model_func is None:
-        model_func = redback.model_library.all_models_dict[model]
-
-    if times is None:
-        if transient is not None:
-            times = np.linspace(transient.x.min(), transient.x.max(), 500)
-        else:
-            times = np.linspace(0, 300, 500)
-
-    if redshifts is None:
-        redshifts = [(0.1, '-'), (0.5, '--'), (1.0, '-.'), (2.0, ':'), (3.0, (0, (3, 1, 1, 1)))]
-
-    # Build extra model kwargs: strip frequency/output_format (we supply those per call)
-    if model_kwargs is None:
-        extra_kwargs = {k: v for k, v in (result.model_kwargs or {}).items()
-                        if k not in ('frequency', 'output_format')}
-    else:
-        extra_kwargs = {k: v for k, v in model_kwargs.items()
-                        if k not in ('frequency', 'output_format')}
-
-    band_names  = {'u': 'lsstu', 'g': 'lsstg', 'r': 'lsstr', 'i': 'lssti', 'z': 'lsstz', 'y': 'lssty'}
-    band_colors = {label: BAND_COLORS[reg] for label, reg in band_names.items()}
-    lsst_freqs  = dict(zip(band_names.values(),
-                           redback.utils.bands_to_frequency(list(band_names.values()))))
-
-    param_cols = [c for c in result.posterior.columns
-                  if c not in ('log_likelihood', 'log_prior', 'redshift')]
-    params = result.posterior[param_cols].median().to_dict()
-
-    # No sharex/sharey — hidden empty axes with shared limits cause NaN tick errors
-    fig, axes = plt.subplots(2, 3, figsize=figsize)
-
-    finite_vals = []
-    for ax, (band, band_reg) in zip(axes.flat, band_names.items()):
-        band_plotted = False
-        for z, ls in redshifts:
-            # Try magnitude output first; fall back to flux_density → AB mag conversion
-            # (some models, e.g. sncosmo-based, don't support output_format='magnitude')
-            try:
-                mag = model_func(
-                    times, redshift=z, **params,
-                    bands=np.full(len(times), band_reg),
-                    output_format='magnitude',
-                    **extra_kwargs,
-                )
-            except Exception:
-                try:
-                    flux = model_func(
-                        times, redshift=z, **params,
-                        frequency=np.full(len(times), lsst_freqs[band_reg]),
-                        output_format='flux_density',
-                        **extra_kwargs,
-                    )
-                    # flux in mJy → AB magnitude
-                    with np.errstate(divide='ignore', invalid='ignore'):
-                        mag = -2.5 * np.log10(flux * 1e-3 / 3631.0)
-                except Exception as e:
-                    print(f'Skipping LSST {band} z={z}: {e}')
-                    continue
-            abs_mag = mag - cosmo.distmod(z).value
-            # Replace inf with nan so matplotlib draws clean gaps instead of artifacts
-            abs_mag = np.where(np.isfinite(abs_mag), abs_mag, np.nan)
-            finite = abs_mag[np.isfinite(abs_mag)]
-            if len(finite) == 0:
-                print(f'Skipping LSST {band} z={z}: all-NaN output')
-                continue
-            ax.plot(times, abs_mag, color=band_colors[band], linestyle=ls, label=f'z={z}')
-            finite_vals.extend(finite.tolist())
-            band_plotted = True
-        if not band_plotted:
-            ax.set_visible(False)
-        else:
-            ax.set_title(band, fontsize=14, color=band_colors[band])
-            ax.legend(fontsize=9)
-            ax.set_xlim(times[0], times[-1])
-
-    # Apply consistent limits and labels only to visible axes
-    if finite_vals:
-        ymin = float(np.min(finite_vals))
-        ymax = float(np.max(finite_vals))
-        pad = (ymax - ymin) * 0.05
-        for ax in axes.flat:
-            if ax.get_visible():
-                ax.set_ylim(ymax + pad, ymin - pad)  # inverted: brighter on top
-
-    for ax in axes[1]:
-        if ax.get_visible():
-            ax.set_xlabel('Time (days)', size=13)
-    for ax in axes[:, 0]:
-        if ax.get_visible():
-            ax.set_ylabel('Absolute magnitude', size=13)
-
-    fig.suptitle(f'{name} ({model} median posterior) — LSST bands by redshift', size=15)
-    plt.tight_layout()
-    plt.show()
-
-    return fig, axes
-
 
 _BAND_FREQS_HZ = {
     'u': 8.60e14, 'g': 6.38e14, 'r': 4.86e14,
@@ -636,6 +416,267 @@ _TDE_ANALYTICAL_DEFAULTS = {
     'mej': 1.0, 'vej': 1e4, 'kappa': 0.1, 'kappa_gamma': 10.0,
     'temperature_floor': 5000.0, 'l0': 1e55, 't_0_turn': 50.0,
 }
+
+
+def plot_sed(
+    result,
+    model,
+    t_days_from_peak=0,
+    title=None,
+    model_func=None,
+    redshift=None,
+    n_draws=200,
+    n_freq=500,
+    apply_igm=True,
+    sigma=5,
+    figsize=(9, 7),
+    plot_blackbody=None,
+    blackbody_radius_cm=None,
+    peak_search_range=(0.1, 500),
+    peak_search_n=300,
+    log=False,
+    y_units='flux_density',
+    distance_modulus=True,
+):
+    """
+    Plot the posterior-predictive SED from a fitted redback result at a fixed
+    observer-frame time relative to the light curve peak.
+
+    Evaluates the model at ``t_days_from_peak`` across a grid of observer-frame
+    frequencies, then plots flux density (μJy) vs observer-frame wavelength (Å).
+    The peak time is found by evaluating the median posterior over
+    ``peak_search_range`` and summing flux across all LSST bands.
+
+    Parameters
+    ----------
+    result : redback result
+        Fitted result object.
+    model : str
+        Redback model name (e.g. 'tde_analytical').
+    t_days_from_peak : float
+        Observer-frame days relative to peak (negative = before peak,
+        positive = after). Default: 0 (at peak).
+    title : str or None
+        Full plot title. None generates a default from model/t_days/redshift.
+    model_func : callable or None
+        Model function. If None, looked up from redback.model_library.
+    redshift : float, list of float, or None
+        Redshift(s) to plot. If a list, one curve per redshift is drawn using
+        a colour gradient. If None, uses the median posterior redshift.
+    n_draws : int
+        Number of posterior samples. Default: 200.
+    n_freq : int
+        Number of frequency grid points. Default: 500.
+    apply_igm : bool
+        If True (default), apply Madau (1995) Lyman-alpha forest IGM
+        absorption to the SED. Observer-frame wavelengths below
+        1216*(1+z) Å are attenuated; below 912*(1+z) Å are zeroed.
+    figsize : tuple
+        Figure size. Default: (9, 7).
+    plot_blackbody : float or None
+        If given, overlay a blackbody at this temperature (Kelvin) for each
+        redshift, with IGM applied. Requires ``blackbody_radius_cm``.
+        Default: None.
+    blackbody_radius_cm : float or None
+        Photospheric radius in cm used to compute the solid angle Ω = π (R/d_L)².
+        Typical TDE photospheres are 10¹³–10¹⁵ cm (a few to tens of AU).
+        Required when ``plot_blackbody`` is set.
+    peak_search_range : tuple of (float, float)
+        Observer-frame time range (days) to search for the peak.
+        Default: (0.1, 500).
+    peak_search_n : int
+        Number of time points in the peak search grid. Default: 300.
+
+    Returns
+    -------
+    fig, ax : matplotlib Figure and Axes
+    """
+    import numpy as np
+    import scipy.stats
+
+    if result is not None and model_func is None:
+        model_func = redback.model_library.all_models_dict[model]
+
+    if result is not None:
+        param_cols = [c for c in result.posterior.columns if c not in ('log_likelihood', 'log_prior')]
+        samples = result.posterior[param_cols].sample(n_draws, replace=True).reset_index(drop=True)
+        median_params_base = result.posterior[param_cols].median().to_dict()
+    else:
+        param_cols = samples = median_params_base = None
+
+    # Normalise redshift to a list; track whether single-z mode for title/labels.
+    if isinstance(redshift, (list, tuple)):
+        redshift_list = list(redshift)
+        multi_z = True
+    else:
+        z_val = redshift if redshift is not None else result.posterior['redshift'].median()
+        redshift_list = [z_val]
+        multi_z = False
+
+    import sncosmo
+
+    c_angstrom = 2.998e18  # speed of light in Å/s
+
+    # Derive plot wavelength range from the actual sncosmo LSST bandpasses.
+    _lsst_bands = ['lsstu', 'lsstg', 'lsstr', 'lssti', 'lsstz', 'lssty']
+    _bps = [sncosmo.get_bandpass(b) for b in _lsst_bands]
+    wave_plot_min = min(bp.wave[bp.trans > 0.001 * bp.trans.max()].min() for bp in _bps)
+    wave_plot_max = max(bp.wave[bp.trans > 0.001 * bp.trans.max()].max() for bp in _bps)
+
+    # Frequency grid spanning the full Rubin observer-frame coverage.
+    freq_min = c_angstrom / wave_plot_max
+    freq_max = c_angstrom / wave_plot_min
+    freq_obs = np.linspace(freq_min, freq_max, n_freq)
+    wave_obs_ang = c_angstrom / freq_obs  # observer-frame wavelength
+    order = np.argsort(wave_obs_ang)
+    w = wave_obs_ang[order]
+
+    fig = plt.figure(figsize=figsize)
+    gs = fig.add_gridspec(2, 1, height_ratios=[1, 5], hspace=0.0)
+    ax_filt = fig.add_subplot(gs[0])
+    ax = fig.add_subplot(gs[1])
+
+    lsst_colors = [BAND_COLORS[b] for b in _lsst_bands]
+    for color, bp in zip(lsst_colors, _bps):
+        ax_filt.plot(bp.wave, bp.trans, color=color, lw=2, alpha=0.8)
+    ax_filt.set_xlim(wave_plot_min, wave_plot_max)
+    ax_filt.axis('off')
+
+    if title is None:
+        sign = '+' if t_days_from_peak >= 0 else ''
+        if multi_z:
+            title = f'{model}  |  {sign}{t_days_from_peak:.1f} d from peak'
+        else:
+            title = f'{model}  |  {sign}{t_days_from_peak:.1f} d from peak  |  z = {redshift_list[0]:.3f}'
+    ax_filt.set_title(title, fontsize=40)
+
+    # Colour map: single z → steelblue; multiple z → gradient low→high z.
+    if multi_z:
+        cmap = plt.cm.plasma
+        z_norm = [(z - min(redshift_list)) / (max(redshift_list) - min(redshift_list) or 1)
+                  for z in redshift_list]
+        curve_colors = [cmap(0.15 + 0.7 * t) for t in z_norm]
+    else:
+        curve_colors = ['steelblue']
+
+    tail = (1 - scipy.stats.norm.cdf(sigma)) * 100
+
+    # Pre-compute reference d_L for distance_modulus=False rescaling of model draws.
+    if not distance_modulus and result is not None:
+        from astropy.cosmology import Planck18 as cosmo
+        _d_ref_cm = cosmo.luminosity_distance(redshift_list[0]).to('cm').value
+
+    for z, color in zip(redshift_list, curve_colors):
+        if apply_igm and z > 0:
+            from thor.utils.lightcurve_sims import igm_laf_transmission
+            igm_trans = igm_laf_transmission(wave_obs_ang, z)
+        else:
+            igm_trans = np.ones(n_freq)
+
+        if result is not None:
+            # Find peak at this redshift.
+            median_params = dict(median_params_base)
+            median_params['redshift'] = z
+            t_search = np.linspace(peak_search_range[0], peak_search_range[1], peak_search_n)
+            total_flux = np.zeros(peak_search_n)
+            for freq in freq_obs[::max(1, n_freq // 20)]:
+                try:
+                    total_flux += model_func(
+                        t_search, **median_params,
+                        frequency=np.full(peak_search_n, freq),
+                        output_format='flux_density',
+                    )
+                except Exception:
+                    pass
+            t_peak = t_search[np.argmax(total_flux)]
+            t_days = t_peak + t_days_from_peak
+            times_grid = np.full(n_freq, t_days)
+
+            draws = []
+            for _, row in samples.iterrows():
+                params = row.to_dict()
+                params['redshift'] = z
+                try:
+                    fd = model_func(
+                        times_grid, **params,
+                        frequency=freq_obs,
+                        output_format='flux_density',
+                    )
+                    draws.append(fd * 1e3 * igm_trans)  # mJy → μJy, IGM applied
+                except Exception:
+                    continue
+
+            if not draws:
+                print(f"  Warning: all draws failed for z={z}, skipping.")
+            else:
+                draws = np.array(draws)
+
+                # Remove distance dimming: rescale all z to the reference distance.
+                if not distance_modulus:
+                    from astropy.cosmology import Planck18 as cosmo
+                    d_l_z_cm = cosmo.luminosity_distance(z).to('cm').value
+                    draws = draws * (d_l_z_cm / _d_ref_cm) ** 2
+
+                # Convert μJy → F_λ [erg/s/cm²/Å] if requested.
+                # F_λ = F_ν * c / λ²,  F_ν[cgs] = flux_μJy * 1e-29 erg/s/cm²/Hz
+                if y_units == 'spectral_flux_density':
+                    conv = c_angstrom * 1e-29 / wave_obs_ang ** 2  # shape (n_freq,)
+                    draws = draws * conv[np.newaxis, :]
+
+            median = np.median(draws, axis=0)
+            lo, hi = np.percentile(draws, [tail, 100 - tail], axis=0)
+
+            z_label = f'z = {z:.2f}' if multi_z else 'Thermal TDE'
+            ax.plot(w, median[order], color=color, lw=2, label=z_label)
+            ax.fill_between(w, lo[order], hi[order], alpha=0.15, color=color,
+                            label=f'{sigma}σ' if not multi_z else None)
+
+        if plot_blackbody is not None:
+            from thor.utils.lightcurve_sims import sim_blackbody
+            from astropy.cosmology import Planck18 as cosmo
+            if distance_modulus and blackbody_radius_cm is None:
+                raise ValueError("blackbody_radius_cm is required when plot_blackbody is set and distance_modulus=True.")
+            if distance_modulus:
+                d_l_cm = cosmo.luminosity_distance(z).to('cm').value
+                solid_angle_sr = np.pi * (blackbody_radius_cm / d_l_cm) ** 2
+            else:
+                solid_angle_sr = np.pi
+            bb_wave, bb_f_lam = sim_blackbody(
+                plot_blackbody, z,
+                wavelengths_ang=c_angstrom / freq_obs / (1 + z),
+                solid_angle_sr=solid_angle_sr,
+                apply_igm=apply_igm,
+            )
+            if y_units == 'spectral_flux_density':
+                # sim_blackbody already returns F_λ [erg/s/cm²/Å]
+                bb_y = bb_f_lam
+            else:
+                # Convert F_λ → F_ν [μJy]
+                bb_f_nu_ujy = bb_f_lam * bb_wave ** 2 / c_angstrom / 1e-23 * 1e6
+                bb_y = bb_f_nu_ujy
+            bb_order = np.argsort(bb_wave)
+            if multi_z:
+                bb_label = f'z = {z:.2f}'
+            else:
+                bb_label = f'BB {plot_blackbody:.0f} K'
+            ax.plot(bb_wave[bb_order], bb_y[bb_order],
+                    color=color, lw=2, ls='--', label=bb_label)
+
+    ax.set_xlabel('Observer-frame wavelength (Å)', fontsize=36)
+    if y_units == 'spectral_flux_density':
+        ax.set_ylabel(r'Spectral flux density (erg s$^{-1}$ cm$^{-2}$ Å$^{-1}$)', fontsize=36)
+    else:
+        ax.set_ylabel('Flux density (μJy)', fontsize=36)
+    ax.tick_params(axis='both', labelsize=28, length=12, width=3)
+    ax.set_xlim(wave_plot_min, wave_plot_max)
+    if log:
+        ax.set_yscale('log')
+    ax.legend(fontsize=28)
+
+    plt.tight_layout()
+    plt.show()
+
+    return fig, ax
 
 
 def plot_tde_analytical(
@@ -741,8 +782,18 @@ class RubinSimulator:
         Override redshift. None uses the median posterior redshift.
     filters : list of str or None
         LSST filters to simulate. Default: ['g', 'r', 'i', 'z'].
-    phase_bounds : tuple of (float, float)
-        (min, max) phase in days passed to RedbackWrapperModel. Default: (0.1, 300.0).
+    phase_bounds : tuple of (float or None, float or None)
+        (min, max) phase in days passed to RedbackWrapperModel. Use None for
+        open-ended upper bound (observations beyond the model range are
+        zero-padded). Default: (0.1, None).
+    obs_time_window_offset : tuple of (float, float) or None
+        (days_before, days_after) the explosion time to include observations.
+        E.g. (-5, 20) observes from 5 days before to 20 days after t0,
+        producing pre-explosion non-detections useful for constraining t0.
+        None uses the full survey window. Default: None.
+    min_snr : float
+        Minimum SNR threshold for flagging an observation as a detection
+        in results_augment_lightcurves. Default: 5.0.
     """
 
     OPSIM_FILENAMES = {
@@ -775,7 +826,10 @@ class RubinSimulator:
         opsim_path=None,
         redshift=None,
         filters=None,
-        phase_bounds=(0.1, 300.0),
+        phase_bounds=(0.1, None),
+        obs_time_window_offset=None,
+        min_snr=5.0,
+        apply_igm=True,
     ):
         if survey not in ('baseline', 'ddf'):
             raise ValueError(f"survey must be 'baseline' or 'ddf', got {survey!r}")
@@ -787,6 +841,9 @@ class RubinSimulator:
         self.redshift = redshift
         self.filters = filters or ['g', 'r', 'i', 'z']
         self.phase_bounds = phase_bounds
+        self.obs_time_window_offset = obs_time_window_offset
+        self.min_snr = min_snr
+        self.apply_igm = apply_igm
         self.lightcurves = None
         self._params = None
 
@@ -801,7 +858,10 @@ class RubinSimulator:
         data_dir='.',
         opsim_path=None,
         filters=None,
-        phase_bounds=(0.1, 300.0),
+        phase_bounds=(0.1, None),
+        obs_time_window_offset=None,
+        min_snr=5.0,
+        apply_igm=True,
     ):
         """
         Create a RubinSimulator from a manually-specified parameter dict,
@@ -823,8 +883,14 @@ class RubinSimulator:
             Explicit path to an OpSim database, overriding data_dir + survey lookup.
         filters : list of str or None
             LSST filters to simulate. Default: ['g', 'r', 'i', 'z'].
-        phase_bounds : tuple of (float, float)
-            (min, max) phase in days. Default: (0.1, 300.0).
+        phase_bounds : tuple of (float or None, float or None)
+            (min, max) phase in days. Default: (0.1, None).
+        obs_time_window_offset : tuple of (float, float) or None
+            (days_before, days_after) around explosion. Default: None.
+        min_snr : float
+            Detection SNR threshold. Default: 5.0.
+        apply_igm : bool
+            Apply Madau (1995) IGM Lyman-alpha forest absorption. Default: True.
 
         Returns
         -------
@@ -862,6 +928,9 @@ class RubinSimulator:
         instance.redshift = params['redshift']
         instance.filters = filters or ['g', 'r', 'i', 'z']
         instance.phase_bounds = phase_bounds
+        instance.obs_time_window_offset = obs_time_window_offset
+        instance.min_snr = min_snr
+        instance.apply_igm = apply_igm
         instance.lightcurves = None
         instance._params = None
         instance._setup()
@@ -873,7 +942,7 @@ class RubinSimulator:
         from lightcurvelynx.astro_utils.passbands import PassbandGroup
         from lightcurvelynx.survey_info import SurveyInfo
         from lightcurvelynx.math_nodes.ra_dec_sampler import ObsTableRADECSampler
-        from lightcurvelynx.utils.extrapolate import ConstantPadding
+        from lightcurvelynx.utils.extrapolate import ZeroPadding
         import numpy as np
 
         opsim_db = OpSim.from_db(self.opsim_path)
@@ -916,19 +985,39 @@ class RubinSimulator:
                 t0=self._t0,
                 ra=ra_dec_sampler.ra,
                 dec=ra_dec_sampler.dec,
-                time_extrapolation=(ConstantPadding(0.0), ConstantPadding(0.0)),
+                time_extrapolation=(ZeroPadding(), ZeroPadding()),
             )
         else:
             from lightcurvelynx.models.redback_models import RedbackWrapperModel
             params['t0'] = t_min  # redback t0 = survey start MJD
             self._t0 = t_min
-            self._source = RedbackWrapperModel(
+
+            # RedbackWrapperModel calls the redback function with
+            # output_format='sncosmo_source' then queries it at observer-frame
+            # wavelengths in compute_sed().  Wrapping the model function at the
+            # frequency level would never fire, so IGM must be applied inside
+            # compute_sed() where the wavelength array is available.
+            if self.apply_igm and params.get('redshift', 0) > 0:
+                from thor.utils.lightcurve_sims import igm_laf_transmission as _igm_fn
+                _igm_z = float(params['redshift'])
+
+                class _IGMRedbackWrapperModel(RedbackWrapperModel):
+                    def compute_sed(self, times, wavelengths, graph_state=None, **kwargs):
+                        flux = super().compute_sed(times, wavelengths, graph_state, **kwargs)
+                        igm = _igm_fn(wavelengths, _igm_z)
+                        return flux * igm[np.newaxis, :]
+
+                wrapper_cls = _IGMRedbackWrapperModel
+            else:
+                wrapper_cls = RedbackWrapperModel
+
+            self._source = wrapper_cls(
                 redback.model_library.all_models_dict[self.model],
                 parameters=params,
                 ra=ra_dec_sampler.ra,
                 dec=ra_dec_sampler.dec,
                 phase_bounds=self.phase_bounds,
-                time_extrapolation=(ConstantPadding(0.0), ConstantPadding(0.0)),
+                time_extrapolation=(ZeroPadding(), ZeroPadding()),
             )
 
     def simulate(self, n_sims=1):
@@ -943,12 +1032,85 @@ class RubinSimulator:
         Returns
         -------
         lightcurves : nested_pandas.NestedFrame
+            Augmented with SNR, detection flag, AB mag/magerr columns.
         """
         from lightcurvelynx.simulate import simulate_lightcurves
-        self.lightcurves = simulate_lightcurves(self._source, n_sims, self._survey_info)
+        from lightcurvelynx.utils.post_process_results import results_augment_lightcurves
+        self.lightcurves = simulate_lightcurves(
+            self._source, n_sims, self._survey_info,
+            obs_time_window_offset=self.obs_time_window_offset,
+        )
+        results_augment_lightcurves(self.lightcurves, min_snr=self.min_snr)
         return self.lightcurves
 
-    def plot(self, idx=0, tmax_days=None, plot_magnitudes=True, name=None, ax=None):
+    # Short-name → LSST-qualified name for filter remapping before from_lightcurvelynx.
+    _FILTER_REMAP = {
+        'u': 'lsstu', 'g': 'lsstg', 'r': 'lsstr',
+        'i': 'lssti', 'z': 'lsstz', 'y': 'lssty',
+    }
+
+    def to_transient(
+        self,
+        name,
+        idx=0,
+        use_phase_model=False,
+        include_upper_limits=False,
+        active_bands='all',
+    ):
+        """
+        Convert a simulated lightcurve to a redback Transient object.
+
+        Chains results_augment_lightcurves (already called by simulate()),
+        remaps short filter names (g → lsstg etc.), and calls
+        Transient.from_lightcurvelynx.
+
+        Parameters
+        ----------
+        name : str
+            Transient name passed to from_lightcurvelynx.
+        idx : int
+            Index of the simulated lightcurve to use. Default: 0.
+        use_phase_model : bool
+            If True, pass raw MJD times and use a t0_* fit model (e.g.
+            t0_tde_analytical) so the explosion epoch is a free parameter.
+            Default: False.
+        include_upper_limits : bool
+            Keep non-detections as upper limits. Default: False.
+        active_bands : array-like or 'all'
+            Bands to activate on the transient. Default: 'all'.
+
+        Returns
+        -------
+        transient : redback Transient
+        """
+        import numpy as np
+
+        if self.lightcurves is None:
+            raise RuntimeError("No lightcurves yet — call simulate() first.")
+
+        lc = self.lightcurves.iloc[idx]['lightcurve'].copy()
+
+        # results_augment_lightcurves adds mag/magerr/detection; call it here
+        # in case the user is calling to_transient() without having called
+        # simulate() through the normal path (e.g. after loading from disk).
+        if 'mag' not in lc.columns:
+            from lightcurvelynx.utils.post_process_results import augment_single_lightcurve
+            augment_single_lightcurve(lc, min_snr=self.min_snr, t0=self._t0)
+        elif 'time_rel' not in lc.columns:
+            lc['time_rel'] = lc['mjd'] - self._t0
+
+        # Remap short filter names → LSST-qualified names for redback.
+        lc['filter'] = lc['filter'].map(lambda f: self._FILTER_REMAP.get(f, f))
+
+        return redback.transient.TDE.from_lightcurvelynx(
+            name=name,
+            data=lc,
+            use_phase_model=use_phase_model,
+            include_upper_limits=include_upper_limits,
+            active_bands=active_bands,
+        )
+
+    def plot(self, idx=0, tmax_days=None, plot_magnitudes=True, title=None, ax=None):
         """
         Plot a simulated lightcurve.
 
@@ -960,8 +1122,8 @@ class RubinSimulator:
             Clip lightcurve to this many days after t0. None shows all.
         plot_magnitudes : bool
             Plot AB magnitude instead of flux. Default: True.
-        name : str or None
-            Object name for the plot title. None omits it.
+        title : str or None
+            Full plot title. None generates a default title from model/redshift/survey.
         ax : matplotlib Axes or None
             Axes to plot into. None creates a new figure.
 
@@ -969,7 +1131,7 @@ class RubinSimulator:
         -------
         ax : matplotlib Axes
         """
-        from lightcurvelynx.utils.plotting import plot_lightcurves as _plot_lc
+        import numpy as np
 
         if self.lightcurves is None:
             raise RuntimeError("No lightcurves yet — call simulate() first.")
@@ -979,41 +1141,602 @@ class RubinSimulator:
         if tmax_days is not None:
             lc = lc[lc['days'] <= tmax_days]
 
-        z = self._params['redshift']
-        title = (
-            f'{name} ({self.model}, z={z:.3f}, survey={self.survey}) simulated LSST photometry'
-            if name else
-            f'{self.model} z={z:.3f} [{self.survey}] simulated LSST photometry'
-        )
+        if title is None:
+            z = self._params['redshift']
+            title = f'{self.model} z={z:.3f} [{self.survey}] simulated LSST photometry'
 
-        ax = _plot_lc(
-            fluxes=lc['flux'].values,
-            times=lc['days'].values,
-            fluxerrs=lc['fluxerr'].values,
-            filters=lc['filter'].values,
-            colormap=self.BAND_COLORS,
-            plot_magnitudes=plot_magnitudes,
-            title=title,
-            ax=ax,
-        )
+        if ax is None:
+            fig, ax = plt.subplots(figsize=(9, 7))
 
-        # Set y limits from photometry values only, ignoring error bars
+        filters = lc['filter'].values
+        days = lc['days'].values
+
+        if plot_magnitudes and 'mag' in lc.columns:
+            det = lc['detection'].values if 'detection' in lc.columns else np.ones(len(lc), dtype=bool)
+            for band in sorted(set(filters)):
+                mask = (filters == band) & det
+                if not mask.any():
+                    continue
+                color = self.BAND_COLORS.get(band, None)
+                ax.errorbar(
+                    days[mask], lc['mag'].values[mask],
+                    yerr=lc['magerr'].values[mask],
+                    fmt='o', color=color, label=band,
+                    markersize=12, elinewidth=3, capsize=6,
+                )
+        else:
+            fluxes = lc['flux'].values
+            fluxerrs = lc['fluxerr'].values
+            for band in sorted(set(filters)):
+                mask = filters == band
+                color = self.BAND_COLORS.get(band, None)
+                ax.errorbar(
+                    days[mask], fluxes[mask], yerr=fluxerrs[mask],
+                    fmt='o', color=color, label=band,
+                    markersize=12, elinewidth=3, capsize=6,
+                )
+
+        ax.set_xlabel('Days', fontsize=36)
+        ylabel = 'AB magnitude' if plot_magnitudes else 'Flux (nJy)'
+        ax.set_ylabel(ylabel, fontsize=36)
+        ax.set_title(title, fontsize=40)
+        ax.tick_params(axis='both', labelsize=28, length=12, width=3)
+        if plot_magnitudes:
+            ax.invert_yaxis()
+        ax.legend(fontsize=14, markerscale=1.5)
+        plt.tight_layout()
+        plt.show()
+        return ax
+
+    def plot_composite_lightcurve(
+        self, colors, idx=0, tmax_days=None, max_sep_days=7, title=None, ax=None
+    ):
+        """
+        Plot color lightcurves from paired band observations.
+
+        For each color string in ``colors`` (e.g. ``'g-r'``), finds pairs of
+        detections in the two bands within ``max_sep_days`` of each other,
+        computes the magnitude difference (band1 - band2), and plots it at the
+        median day of the two observations.
+
+        Parameters
+        ----------
+        colors : list of str
+            Color indices to compute, e.g. ``['g-r', 'u-g']``.  Each string
+            must be of the form ``'<band1>-<band2>'``.
+        idx : int
+            Index into lightcurves to use. Default: 0.
+        tmax_days : float or None
+            Clip to this many days after t0. None shows all.
+        max_sep_days : float
+            Maximum separation in days between paired observations. Default: 7.
+        title : str or None
+            Plot title. None generates a default.
+        ax : matplotlib Axes or None
+            Axes to plot into. None creates a new figure.
+
+        Returns
+        -------
+        ax : matplotlib Axes
+        """
         import numpy as np
-        fluxes = lc['flux'].values
-        valid = np.isfinite(fluxes) & (fluxes > 0)
-        if valid.any():
-            if plot_magnitudes:
-                from lightcurvelynx.astro_utils.mag_flux import flux2mag
-                mags = flux2mag(fluxes[valid])
-                finite_mags = mags[np.isfinite(mags)]
-                if len(finite_mags) > 0:
-                    pad = (finite_mags.max() - finite_mags.min()) * 0.1
-                    ax.set_ylim(finite_mags.max() + pad, finite_mags.min() - pad)
-            else:
-                f = fluxes[valid]
-                pad = (f.max() - f.min()) * 0.1
-                ax.set_ylim(f.min() - pad, f.max() + pad)
 
-        ax.set_xlabel('Days since t0')
+        if self.lightcurves is None:
+            raise RuntimeError("No lightcurves yet — call simulate() first.")
+
+        lc = self.lightcurves.iloc[idx]['lightcurve'].copy()
+        lc['days'] = lc['mjd'] - self._t0
+        if tmax_days is not None:
+            lc = lc[lc['days'] <= tmax_days]
+
+        det = lc['detection'].values if 'detection' in lc.columns else np.ones(len(lc), dtype=bool)
+        lc = lc[det & np.isfinite(lc['mag'].values) & np.isfinite(lc['magerr'].values)]
+
+        if title is None:
+            z = self._params['redshift']
+            title = f'{self.model} z={z:.3f} [{self.survey}] color lightcurves'
+
+        if ax is None:
+            fig, ax = plt.subplots(figsize=(9, 7))
+
+        for color_str in colors:
+            parts = color_str.split('-')
+            if len(parts) != 2:
+                raise ValueError(f"Color string must be '<band1>-<band2>', got {color_str!r}")
+            band1, band2 = parts
+
+            b1 = lc[lc['filter'] == band1]
+            b2 = lc[lc['filter'] == band2]
+            if b1.empty or b2.empty:
+                continue
+
+            days1 = b1['days'].values
+            mag1 = b1['mag'].values
+            err1 = b1['magerr'].values
+            days2 = b2['days'].values
+            mag2 = b2['mag'].values
+            err2 = b2['magerr'].values
+
+            used_j = set()
+            plot_days, plot_col, plot_err = [], [], []
+            for i in range(len(days1)):
+                diffs = np.abs(days2 - days1[i])
+                candidates = np.where(diffs <= max_sep_days)[0]
+                if len(candidates) == 0:
+                    continue
+                j = candidates[np.argmin(diffs[candidates])]
+                if j in used_j:
+                    continue
+                used_j.add(j)
+                plot_days.append((days1[i] + days2[j]) / 2.0)
+                plot_col.append(mag1[i] - mag2[j])
+                plot_err.append(np.sqrt(err1[i] ** 2 + err2[j] ** 2))
+
+            if not plot_days:
+                continue
+
+            plot_days = np.array(plot_days)
+            plot_col = np.array(plot_col)
+            plot_err = np.array(plot_err)
+            order = np.argsort(plot_days)
+
+            fill_color = self.BAND_COLORS.get(band2, 'gray')
+            edge_color = self.BAND_COLORS.get(band1, 'black')
+            ax.errorbar(
+                plot_days[order], plot_col[order], yerr=plot_err[order],
+                fmt='o', color=fill_color, mec=edge_color, mew=2,
+                label=color_str, markersize=10, elinewidth=2, capsize=5,
+                ecolor=fill_color,
+            )
+
+        ax.axhline(0, color='gray', lw=1, ls='--', alpha=0.5)
+        ax.set_xlabel('Days', fontsize=36)
+        ax.set_ylabel('Color (mag)', fontsize=36)
+        ax.set_title(title, fontsize=40)
+        ax.tick_params(axis='both', labelsize=28, length=12, width=3)
+        ax.legend(fontsize=22, markerscale=1.5)
+        plt.tight_layout()
+        plt.show()
+        return ax
+
+
+class ArtificialRubinSimulator:
+    """
+    Simulate Rubin/LSST photometry with idealized uniform cadence.
+
+    Instead of an OpSim pointing database, generates one observation per filter
+    per ``cadence_days`` over a fixed time window.  Uses LSST filter central
+    frequencies and representative single-visit 5σ depths to add realistic
+    photometric noise.
+
+    Parameters
+    ----------
+    result : redback result
+        Fitted result object. Median posterior is used as the model parameters.
+    model : str
+        Redback model name (e.g. 'tde_analytical').
+    redshift : float or None
+        Override redshift. None uses the median posterior redshift.
+    filters : list of str, 'rubin', 'flat', or None
+        LSST filters to simulate. 'rubin' (default) evaluates the model at each
+        filter's central frequency. 'flat' integrates across each filter's full
+        wavelength range with 100% throughput (average of ``flat_n_samples``
+        frequencies uniformly spaced across the band). A list of band names uses
+        central-frequency mode for those bands.
+    flat_n_samples : int
+        Number of frequency samples per band in flat-filter mode. Default: 20.
+    cadence_days : float
+        Days between observations in each filter. Default: 7.
+    t_start : float
+        Start time in days post-explosion. Default: 0.1.
+    t_end : float
+        End time in days post-explosion. Default: 300.
+    apply_igm : bool
+        Apply Madau (1995) IGM Lyman-alpha forest absorption. Default: True.
+    min_snr : float
+        SNR threshold for flagging a point as a detection. Default: 5.0.
+    """
+
+    # Representative single-visit 5σ depths (AB mag), from Ivezic+2019
+    LSST_5SIGMA_DEPTHS = {
+        'u': 23.9, 'g': 25.0, 'r': 24.7, 'i': 24.0, 'z': 23.3, 'y': 22.1,
+    }
+
+    # Central frequencies in Hz
+    LSST_FREQS_HZ = {
+        'u': 8.60e14, 'g': 6.38e14, 'r': 4.86e14,
+        'i': 4.01e14, 'z': 3.30e14, 'y': 3.00e14,
+    }
+
+    # Band edge frequencies in Hz (ν_min, ν_max), from approximate LSST filter edges
+    LSST_BAND_RANGES_HZ = {
+        'u': (7.50e14, 9.38e14),  # 320–400 nm
+        'g': (5.44e14, 7.50e14),  # 400–551 nm
+        'r': (4.34e14, 5.44e14),  # 552–691 nm
+        'i': (3.66e14, 4.34e14),  # 691–819 nm
+        'z': (3.25e14, 3.66e14),  # 819–923 nm
+        'y': (2.78e14, 3.16e14),  # 950–1080 nm
+    }
+
+    BAND_COLORS = RubinSimulator.BAND_COLORS
+
+    def __init__(
+        self,
+        result=None,
+        model=None,
+        redshift=None,
+        filters=None,
+        cadence_days=7,
+        t_start=0.1,
+        t_end=300,
+        apply_igm=True,
+        min_snr=5.0,
+        flat_n_samples=20,
+        blackbody_temperature_k=None,
+        blackbody_radius_cm=None,
+    ):
+        if result is None and blackbody_temperature_k is None:
+            raise ValueError("Provide either 'result' (redback fit) or 'blackbody_temperature_k'.")
+        self.result = result
+        self.model = model
+        self.redshift = redshift
+        self.blackbody_temperature_k = blackbody_temperature_k
+        self.blackbody_radius_cm = blackbody_radius_cm
+        if filters == 'flat':
+            self._filter_mode = 'flat'
+            self.filters = ['u', 'g', 'r', 'i', 'z', 'y']
+        elif filters == 'rubin' or filters is None:
+            self._filter_mode = 'rubin'
+            self.filters = ['u', 'g', 'r', 'i', 'z', 'y']
+        else:
+            self._filter_mode = 'rubin'
+            self.filters = filters
+        self.flat_n_samples = flat_n_samples
+        self.cadence_days = cadence_days
+        self.t_start = t_start
+        self.t_end = t_end
+        self.apply_igm = apply_igm
+        self.min_snr = min_snr
+        self.lightcurves = None
+        self._setup()
+
+    def _setup(self):
+        import numpy as np
+
+        # 1σ flux noise per filter from 5σ depth [μJy] — same for both modes
+        self._sigma_ujy = {
+            f: 3631e6 * 10 ** (-self.LSST_5SIGMA_DEPTHS[f] / 2.5) / 5
+            for f in self.filters
+        }
+
+        if self.blackbody_temperature_k is not None:
+            self._bb_mode = True
+            self._setup_blackbody()
+        else:
+            self._bb_mode = False
+            self._setup_redback()
+
+    def _setup_redback(self):
+        import numpy as np
+
+        param_cols = [c for c in self.result.posterior.columns
+                      if c not in ('log_likelihood', 'log_prior')]
+        self._params = self.result.posterior[param_cols].median().to_dict()
+        if self.redshift is not None:
+            self._params['redshift'] = self.redshift
+        # Times are relative to explosion, so set t0=0
+        self._params['t0'] = 0.0
+
+        self._model_func = redback.model_library.all_models_dict[self.model]
+
+        # IGM transmission at each filter's central wavelength
+        z = self._params.get('redshift', 0)
+        c_angstrom = 2.998e18  # Å/s
+        if self.apply_igm and z > 0:
+            from thor.utils.lightcurve_sims import igm_laf_transmission
+            self._igm = {
+                f: igm_laf_transmission(
+                    np.array([c_angstrom / self.LSST_FREQS_HZ[f]]), z
+                )[0]
+                for f in self.filters
+            }
+        else:
+            self._igm = {f: 1.0 for f in self.filters}
+
+    def _setup_blackbody(self):
+        import numpy as np
+        from thor.utils.lightcurve_sims import sim_blackbody
+
+        c_angstrom = 2.998e18  # Å/s
+        z = self.redshift or 0
+
+        if self.blackbody_radius_cm is not None:
+            from astropy.cosmology import Planck18 as cosmo
+            d_l_cm = cosmo.luminosity_distance(z).to('cm').value if z > 0 else 1e-10
+            solid_angle = np.pi * (self.blackbody_radius_cm / d_l_cm) ** 2
+        else:
+            solid_angle = np.pi
+
+        # Compute per-band flux [μJy] by integrating sim_blackbody across each band.
+        # sim_blackbody returns F_λ [erg/s/cm²/Å] at observer-frame wavelengths.
+        # Convert to F_ν [μJy]: F_ν = F_λ × λ_obs² / c
+        self._bb_flux_ujy = {}
+        for band in self.filters:
+            nu_min, nu_max = self.LSST_BAND_RANGES_HZ[band]
+            sample_freqs = np.linspace(nu_min, nu_max, self.flat_n_samples)
+            wave_rest_ang = c_angstrom / sample_freqs / (1 + z)
+            _, f_lam = sim_blackbody(
+                self.blackbody_temperature_k, z,
+                wavelengths_ang=wave_rest_ang,
+                solid_angle_sr=solid_angle,
+                apply_igm=self.apply_igm,
+            )
+            wave_obs_ang = wave_rest_ang * (1 + z)
+            # F_λ → F_ν [μJy]: F_ν[erg/s/cm²/Hz] = F_λ × λ²/c → ×1e23 Jy → ×1e6 μJy
+            f_nu_ujy = f_lam * wave_obs_ang ** 2 / c_angstrom / 1e-23 * 1e6
+            self._bb_flux_ujy[band] = float(np.mean(f_nu_ujy))
+
+    def simulate(self, n_sims=1):
+        """
+        Run the simulation.
+
+        Parameters
+        ----------
+        n_sims : int
+            Number of independent lightcurves to simulate. Default: 1.
+
+        Returns
+        -------
+        lightcurves : list of pd.DataFrame
+            One DataFrame per simulation with columns: mjd, filter, flux,
+            fluxerr, mag, magerr, snr, detection.  flux/fluxerr in μJy.
+        """
+        import numpy as np
+        import pandas as pd
+
+        times = np.arange(self.t_start, self.t_end + self.cadence_days,
+                          self.cadence_days)
+        self.lightcurves = []
+
+        for _ in range(n_sims):
+            rows = []
+            for band in self.filters:
+                if self._bb_mode:
+                    # Blackbody mode: constant flux at each time point
+                    flux_true = np.full(len(times), self._bb_flux_ujy[band])
+                elif self._filter_mode == 'flat':
+                    # Integrate model SED across band with 100% throughput:
+                    # sample n frequencies uniformly across the band and average.
+                    nu_min, nu_max = self.LSST_BAND_RANGES_HZ[band]
+                    sample_freqs = np.linspace(nu_min, nu_max, self.flat_n_samples)
+                    flux_samples = np.array([
+                        self._model_func(
+                            times, **self._params,
+                            frequency=np.full(len(times), nu),
+                            output_format='flux_density',
+                        )
+                        for nu in sample_freqs
+                    ])
+                    flux_true = flux_samples.mean(axis=0) * 1e3 * self._igm[band]
+                else:
+                    freq = self.LSST_FREQS_HZ[band]
+                    flux_mjy = self._model_func(
+                        times, **self._params,
+                        frequency=np.full(len(times), freq),
+                        output_format='flux_density',
+                    )
+                    flux_true = flux_mjy * 1e3 * self._igm[band]  # mJy → μJy
+
+                sigma = self._sigma_ujy[band]
+                flux_obs = flux_true + np.random.normal(0, sigma, len(times))
+
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    mag = np.where(
+                        flux_obs > 0,
+                        -2.5 * np.log10(flux_obs * 1e-6 / 3631),
+                        np.nan,
+                    )
+                    magerr = np.where(
+                        flux_obs > 0,
+                        2.5 / np.log(10) * sigma / flux_obs,
+                        np.nan,
+                    )
+
+                snr = flux_obs / sigma
+                for i, t in enumerate(times):
+                    rows.append({
+                        'mjd':       t,
+                        'filter':    band,
+                        'flux':      flux_obs[i],
+                        'fluxerr':   sigma,
+                        'mag':       mag[i],
+                        'magerr':    magerr[i],
+                        'snr':       snr[i],
+                        'detection': snr[i] >= self.min_snr,
+                    })
+
+            lc = (pd.DataFrame(rows)
+                  .sort_values('mjd')
+                  .reset_index(drop=True))
+            self.lightcurves.append(lc)
+
+        return self.lightcurves
+
+    def plot(self, idx=0, tmax_days=None, plot_magnitudes=True, title=None, ax=None):
+        """
+        Plot a simulated lightcurve.
+
+        Parameters
+        ----------
+        idx : int
+            Index into lightcurves to plot. Default: 0.
+        tmax_days : float or None
+            Clip to this many days. None shows all.
+        plot_magnitudes : bool
+            Plot AB magnitude instead of flux. Default: True.
+        title : str or None
+            Plot title. None generates a default.
+        ax : matplotlib Axes or None
+            Axes to plot into. None creates a new figure.
+
+        Returns
+        -------
+        ax : matplotlib Axes
+        """
+        import numpy as np
+
+        if self.lightcurves is None:
+            raise RuntimeError("No lightcurves yet — call simulate() first.")
+
+        lc = self.lightcurves[idx].copy()
+        if tmax_days is not None:
+            lc = lc[lc['mjd'] <= tmax_days]
+
+        if title is None:
+            z = self._params['redshift']
+            title = (f'{self.model} z={z:.3f} '
+                     f'[artificial {self.cadence_days:.0f}d cadence] simulated LSST photometry')
+
+        if ax is None:
+            fig, ax = plt.subplots(figsize=(9, 7))
+
+        for band in sorted(lc['filter'].unique()):
+            mask = (lc['filter'] == band) & lc['detection']
+            if not mask.any():
+                continue
+            color = self.BAND_COLORS.get(band)
+            if plot_magnitudes:
+                ax.errorbar(
+                    lc.loc[mask, 'mjd'], lc.loc[mask, 'mag'],
+                    yerr=lc.loc[mask, 'magerr'],
+                    fmt='o', color=color, label=band,
+                    markersize=12, elinewidth=3, capsize=6,
+                )
+            else:
+                ax.errorbar(
+                    lc.loc[mask, 'mjd'], lc.loc[mask, 'flux'],
+                    yerr=lc.loc[mask, 'fluxerr'],
+                    fmt='o', color=color, label=band,
+                    markersize=12, elinewidth=3, capsize=6,
+                )
+
+        ax.set_xlabel('Days', fontsize=36)
+        ax.set_ylabel('AB magnitude' if plot_magnitudes else 'Flux (μJy)', fontsize=36)
+        ax.set_title(title, fontsize=40)
+        ax.tick_params(axis='both', labelsize=28, length=12, width=3)
+        if plot_magnitudes:
+            ax.invert_yaxis()
+        ax.legend(fontsize=14, markerscale=1.5)
+        plt.tight_layout()
+        plt.show()
+        return ax
+
+    def plot_composite_lightcurve(
+        self, colors, idx=0, tmax_days=None, max_sep_days=7, title=None, ax=None
+    ):
+        """
+        Plot color lightcurves from paired band observations.
+
+        For each color string in ``colors`` (e.g. ``'g-r'``), finds pairs of
+        detections in the two bands within ``max_sep_days`` of each other,
+        computes the magnitude difference (band1 - band2), and plots it at the
+        median day of the two observations.
+
+        Parameters
+        ----------
+        colors : list of str
+            Color indices to compute, e.g. ``['g-r', 'u-g']``.
+        idx : int
+            Index into lightcurves to use. Default: 0.
+        tmax_days : float or None
+            Clip to this many days. None shows all.
+        max_sep_days : float
+            Maximum separation in days between paired observations. Default: 7.
+        title : str or None
+            Plot title. None generates a default.
+        ax : matplotlib Axes or None
+            Axes to plot into. None creates a new figure.
+
+        Returns
+        -------
+        ax : matplotlib Axes
+        """
+        import numpy as np
+
+        if self.lightcurves is None:
+            raise RuntimeError("No lightcurves yet — call simulate() first.")
+
+        lc = self.lightcurves[idx].copy()
+        if tmax_days is not None:
+            lc = lc[lc['mjd'] <= tmax_days]
+
+        det = lc['detection'].values if 'detection' in lc.columns else np.ones(len(lc), dtype=bool)
+        lc = lc[det & np.isfinite(lc['mag'].values) & np.isfinite(lc['magerr'].values)]
+
+        if title is None:
+            z = self._params['redshift']
+            title = (f'{self.model} z={z:.3f} '
+                     f'[artificial {self.cadence_days:.0f}d cadence] color lightcurves')
+
+        if ax is None:
+            fig, ax = plt.subplots(figsize=(9, 7))
+
+        for color_str in colors:
+            parts = color_str.split('-')
+            if len(parts) != 2:
+                raise ValueError(f"Color string must be '<band1>-<band2>', got {color_str!r}")
+            band1, band2 = parts
+
+            b1 = lc[lc['filter'] == band1]
+            b2 = lc[lc['filter'] == band2]
+            if b1.empty or b2.empty:
+                continue
+
+            days1 = b1['mjd'].values
+            mag1 = b1['mag'].values
+            err1 = b1['magerr'].values
+            days2 = b2['mjd'].values
+            mag2 = b2['mag'].values
+            err2 = b2['magerr'].values
+
+            used_j = set()
+            plot_days, plot_col, plot_err = [], [], []
+            for i in range(len(days1)):
+                diffs = np.abs(days2 - days1[i])
+                candidates = np.where(diffs <= max_sep_days)[0]
+                if len(candidates) == 0:
+                    continue
+                j = candidates[np.argmin(diffs[candidates])]
+                if j in used_j:
+                    continue
+                used_j.add(j)
+                plot_days.append((days1[i] + days2[j]) / 2.0)
+                plot_col.append(mag1[i] - mag2[j])
+                plot_err.append(np.sqrt(err1[i] ** 2 + err2[j] ** 2))
+
+            if not plot_days:
+                continue
+
+            plot_days = np.array(plot_days)
+            plot_col = np.array(plot_col)
+            plot_err = np.array(plot_err)
+            order = np.argsort(plot_days)
+
+            fill_color = self.BAND_COLORS.get(band2, 'gray')
+            edge_color = self.BAND_COLORS.get(band1, 'black')
+            ax.errorbar(
+                plot_days[order], plot_col[order], yerr=plot_err[order],
+                fmt='o', color=fill_color, mec=edge_color, mew=2,
+                label=color_str, markersize=10, elinewidth=2, capsize=5,
+                ecolor=fill_color,
+            )
+
+        ax.axhline(0, color='gray', lw=1, ls='--', alpha=0.5)
+        ax.set_xlabel('Days', fontsize=36)
+        ax.set_ylabel('Color (mag)', fontsize=36)
+        ax.set_title(title, fontsize=40)
+        ax.tick_params(axis='both', labelsize=28, length=12, width=3)
+        ax.legend(fontsize=22, markerscale=1.5)
+        plt.tight_layout()
         plt.show()
         return ax

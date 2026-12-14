@@ -161,22 +161,48 @@ def babamul_get_alerts(
     def _jd_to_datestr(jd):
         return Time(jd, format="jd").strftime("%m-%d-%Y")
 
+    def _fetch_page(params, offset):
+        """Fetch one page of raw alerts at the given offset."""
+        return babamul.api._request(
+            "get", f"/surveys/{survey.lower()}/alerts",
+            params={**params, "offset": offset},
+        ).get("data", [])
+
     def _fetch_raw(start_jd, end_jd, chunk_size=1/96):
-        """Fetch raw alerts, splitting into 15-min then 5-min chunks if the 100k cap is hit."""
+        """Fetch all raw alerts for a time window, paginating past the 1k API cap."""
         params = {**base_params}
         if start_jd is not None:
             params["start_jd"] = start_jd
         if end_jd is not None:
             params["end_jd"] = end_jd
-        raw = babamul.api._request("get", f"/surveys/{survey.lower()}/alerts", params=params).get("data", [])
-        if len(raw) < 100_000:
+
+        raw = _fetch_page(params, offset=0)
+        if len(raw) < 1_000:
             return raw
+
+        # Hit the cap — paginate with offset until a short page comes back.
+        if verbose:
+            print(f"  paginating JD {start_jd:.4f}–{end_jd:.4f}...")
+        all_raw = list(raw)
+        while True:
+            page = _fetch_page(params, offset=len(all_raw))
+            # If the API doesn't support offset it returns the same first page;
+            # detect that and fall back to time-splitting.
+            if page and page[0].get("candid") == all_raw[0].get("candid"):
+                if verbose:
+                    print(f"  offset not supported — falling back to time-splitting")
+                break
+            all_raw.extend(page)
+            if len(page) < 1_000:
+                return all_raw
+
+        # Time-split fallback (used only if offset pagination isn't supported).
         window = end_jd - start_jd
         min_chunk = 1/288  # 5 minutes
         if window <= min_chunk:
             if verbose:
-                print(f"  WARNING: JD {start_jd:.4f}–{end_jd:.4f} ({window*24*60:.0f} min) still at cap — results may be truncated")
-            return raw
+                print(f"  WARNING: JD {start_jd:.4f}–{end_jd:.4f} ({window*24*60:.0f} min) still at 1k cap — results may be truncated")
+            return all_raw
         next_chunk = min_chunk if window <= chunk_size else chunk_size
         if verbose:
             print(f"  cap hit JD {start_jd:.4f}–{end_jd:.4f} ({window*24*60:.0f} min), splitting into {next_chunk*24*60:.0f}-min chunks")
@@ -293,6 +319,7 @@ def babamul_get_alerts(
     if all_skipped:
         print(f"Skipped {len(all_skipped):,} invalid alerts.")
 
+    print(f"Total alerts fetched: {len(all_alerts):,}.")
     return all_alerts
 
 # ── I/O ───────────────────────────────────────────────────────────────────────
@@ -435,11 +462,12 @@ def fetch_latest_alerts(object_ids, survey="LSST", save=True, verbose=True):
 
 def load_alerts(path, survey="LSST"):
     """
-    Load alerts from a gzip-compressed JSON file saved by save_alerts.
+    Load alerts from one or more gzip-compressed JSON files saved by save_alerts.
 
     Parameters
     ----------
-    path : str or Path
+    path : str or Path or list of (str or Path)
+        Single file path or list of file paths to load and combine.
     survey : str
         "LSST" or "ZTF", used to select the correct model class.
 
@@ -452,10 +480,20 @@ def load_alerts(path, survey="LSST"):
             return base64.b64decode(obj["__bytes__"])
         return obj
 
+    def _load_one(p):
+        with gzip.open(Path(p), "rt") as f:
+            data = json.load(f, object_hook=_object_hook)
+        print(f"Loaded {len(data):,} alerts from {p}.")
+        return data
+
     model = ZtfAlert if survey == "ZTF" else LsstAlert
-    with gzip.open(Path(path), "rt") as f:
-        data = json.load(f, object_hook=_object_hook)
-    print(f"Loaded {len(data):,} alerts from {path}.")
+
+    if isinstance(path, (list, tuple)):
+        data = []
+        for p in path:
+            data.extend(_load_one(p))
+    else:
+        data = _load_one(path)
 
     alerts = [model.model_validate(_coerce_alert(a)) for a in data]
     # The main alerts API doesn't return photometry history inline — those fields
