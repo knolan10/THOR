@@ -5,7 +5,6 @@ import math
 from datetime import datetime, timedelta
 from pathlib import Path
 
-import babamul
 import numpy as np
 from astropy.coordinates import SkyCoord
 from astropy.cosmology import Planck18 as cosmo
@@ -86,10 +85,13 @@ def babamul_get_alerts(
     min_magpsf: float | None = None,
     max_magpsf: float | None = None,
     min_drb: float | None = None,
+    max_drb: float | None = None,
     is_rock: bool | None = None,
     is_star: bool | None = None,
     is_near_brightstar: bool | None = None,
     is_stationary: bool | None = None,
+    limit_babpackage: int = 100_000,
+    limit_babapi: int = 50_000,
     checkpoint_path: str | None = None,
     checkpoint_every: int = 10,
     save: bool = True,
@@ -97,8 +99,8 @@ def babamul_get_alerts(
     verbose: bool = False,
 ):
     """
-    Thin wrapper around babamul.api.get_alerts.
-    Iterates to work around babamul's 100k alert cap, 1 day limit on time range
+    Fetch alerts using skip-based pagination (same strategy as babamul.api.get_alerts
+    internally), iterating 1-day chunks to handle multi-day ranges and large volumes.
 
     Parameters
     ----------
@@ -112,9 +114,9 @@ def babamul_get_alerts(
         Declination in degrees (requires ra and radius_arcsec).
     radius_arcsec : float | None
         Cone search radius in arcseconds (max 600).
-    start_jd : float | str | None
+    start_time : float | str | None
         Start filter as a JD float or date string "MM-DD-YYYY".
-    end_jd : float | str | None
+    end_time : float | str | None
         End filter as a JD float or date string "MM-DD-YYYY".
     min_magpsf : float | None
         Minimum PSF magnitude filter.
@@ -122,6 +124,8 @@ def babamul_get_alerts(
         Maximum PSF magnitude filter.
     min_drb : float | None
         Minimum DRB (reliability) score filter.
+    max_drb : float | None
+        Maximum DRB (reliability) score filter.
     is_rock : bool | None
         Filter for likely solar system objects.
     is_star : bool | None
@@ -130,8 +134,15 @@ def babamul_get_alerts(
         Filter for sources near bright stars.
     is_stationary : bool | None
         Filter for likely stationary sources.
+    limit_babpackage : int
+        Max alerts per babamul.api.get_alerts call (ZTF/LSST). If a window returns
+        exactly this many, the window is split in half and both halves are fetched
+        separately, so all alerts are retrieved regardless of night size. Default 100_000.
+    limit_babapi : int
+        Alerts per raw API page for ROMAN (direct _request calls). Max ~50_000
+        before hitting the 256 MB response limit. Default 50_000.
     save : bool
-        If True (default), save alerts to disk in data/lsst_alert_download/raw_files/.
+        If True (default), save alerts to disk in data/alert_download/raw_files/.
         For multi-day ranges, alerts are saved in chunks of checkpoint_every nights.
         For single-day fetches, all alerts are saved in one file on completion.
         Set to False to return alerts in memory only.
@@ -161,79 +172,88 @@ def babamul_get_alerts(
     def _jd_to_datestr(jd):
         return Time(jd, format="jd").strftime("%m-%d-%Y")
 
-    def _fetch_page(params, offset):
-        """Fetch one page of raw alerts at the given offset."""
-        return babamul.api._request(
-            "get", f"/surveys/{survey.lower()}/alerts",
-            params={**params, "offset": offset},
+    # ── ROMAN fetch (direct API, skip-based pagination) ───────────────────────
+    # ROMAN is not supported by babamul.api.get_alerts (Survey = "ZTF"|"LSST"
+    # only, no RomanAlert model). We call _request directly and return raw dicts.
+    # The ROMAN endpoint supports limit= and skip= but has no babamul wrapper,
+    # so we page through in limit_babapi-sized chunks manually.
+
+    def _fetch_page(params, skip):
+        return _babamul_api._request(
+            "GET", f"/surveys/{survey}/alerts",
+            params={**params, "limit": limit_babapi, "skip": skip},
         ).get("data", [])
 
-    def _fetch_raw(start_jd, end_jd, chunk_size=1/96):
-        """Fetch all raw alerts for a time window, paginating past the 1k API cap."""
+    def _fetch_raw(start_jd, end_jd):
         params = {**base_params}
         if start_jd is not None:
             params["start_jd"] = start_jd
         if end_jd is not None:
             params["end_jd"] = end_jd
-
-        raw = _fetch_page(params, offset=0)
-        if len(raw) < 1_000:
-            return raw
-
-        # Hit the cap — paginate with offset until a short page comes back.
-        if verbose:
-            print(f"  paginating JD {start_jd:.4f}–{end_jd:.4f}...")
-        all_raw = list(raw)
+        all_raw = []
         while True:
-            page = _fetch_page(params, offset=len(all_raw))
-            # If the API doesn't support offset it returns the same first page;
-            # detect that and fall back to time-splitting.
-            if page and page[0].get("candid") == all_raw[0].get("candid"):
-                if verbose:
-                    print(f"  offset not supported — falling back to time-splitting")
-                break
+            page = _fetch_page(params, skip=len(all_raw))
             all_raw.extend(page)
-            if len(page) < 1_000:
-                return all_raw
+            if len(page) < limit_babapi:
+                break
+        return all_raw
 
-        # Time-split fallback (used only if offset pagination isn't supported).
-        window = end_jd - start_jd
-        min_chunk = 1/288  # 5 minutes
-        if window <= min_chunk:
-            if verbose:
-                print(f"  WARNING: JD {start_jd:.4f}–{end_jd:.4f} ({window*24*60:.0f} min) still at 1k cap — results may be truncated")
-            return all_raw
-        next_chunk = min_chunk if window <= chunk_size else chunk_size
+    # ── ZTF/LSST fetch (babamul.api.get_alerts, time-split if cap hit) ────────
+    # babamul.api.get_alerts handles skip-based pagination internally, fetching
+    # in limit_babapi-sized pages up to limit_babpackage total per call. If a
+    # time window returns exactly limit_babpackage alerts (cap hit), we split the
+    # window in half and recurse until each sub-window fits under the cap.
+
+    _MIN_WINDOW = 1 / 288  # 5-minute floor to prevent infinite recursion
+
+    def _fetch_window(s_jd, e_jd):
+        kw = {**base_params}
+        if s_jd is not None: kw["start_jd"] = s_jd
+        if e_jd is not None: kw["end_jd"] = e_jd
+        try:
+            result = _babamul_api.get_alerts(survey, limit=limit_babpackage, **kw)
+        except ValidationError as e:
+            print(f"  ValidationError for JD {s_jd:.4f}–{e_jd:.4f} (possible null field): {e}")
+            return []
+        except Exception as e:
+            print(f"  Error for JD {s_jd:.4f}–{e_jd:.4f}: {type(e).__name__}: {e}")
+            return []
+        if len(result) < limit_babpackage:
+            return result
+        if e_jd - s_jd <= _MIN_WINDOW:
+            print(f"  WARNING: at min window ({(e_jd-s_jd)*24*60:.1f} min), still at cap ({limit_babpackage:,}). Some alerts may be missed.")
+            return result
         if verbose:
-            print(f"  cap hit JD {start_jd:.4f}–{end_jd:.4f} ({window*24*60:.0f} min), splitting into {next_chunk*24*60:.0f}-min chunks")
-        results = []
-        t = start_jd
-        while t < end_jd:
-            t_end = min(t + next_chunk, end_jd)
-            results.extend(_fetch_raw(t, t_end, chunk_size))
-            t = t_end
-        return results
+            print(f"  cap hit ({limit_babpackage:,}), splitting JD {s_jd:.4f}–{e_jd:.4f}...")
+        mid = (s_jd + e_jd) / 2
+        return _fetch_window(s_jd, mid) + _fetch_window(mid, e_jd)
 
     def _fetch_and_validate(start_jd, end_jd):
         start_str = f"{start_jd:.5f}" if start_jd is not None else "any"
         end_str = f"{end_jd:.5f}" if end_jd is not None else "any"
         if verbose:
-            print(f"Fetching alerts for JD {start_str} to {end_str}...")
-        valid, skipped = [], []
-        first_error = None
+            print(f"Fetching alerts for JD {start_str} to {end_str} ({_jd_to_datestr(start_jd) if start_jd else '?'})...", end=" ", flush=True)
         _CUTOUT_KEYS = ("cutoutScience", "cutoutTemplate", "cutoutDifference")
-        for raw in _fetch_raw(start_jd, end_jd):
+
+        if alert_model is None:
+            # ROMAN path
+            raw_list = _fetch_raw(start_jd, end_jd)
             if strip_cutouts:
-                raw = {k: v for k, v in raw.items() if k not in _CUTOUT_KEYS}
-            try:
-                valid.append(alert_model.model_validate(_coerce_alert(raw)))
-            except ValidationError as e:
-                skipped.append(raw)
-                if first_error is None:
-                    first_error = e
-        if first_error is not None:
-            print(f"  First validation error: {first_error}")
-        return valid, skipped
+                raw_list = [{k: v for k, v in r.items() if k not in _CUTOUT_KEYS} for r in raw_list]
+            if verbose:
+                print(f"{len(raw_list):,} alerts")
+            return raw_list, []
+
+        # ZTF / LSST path
+        valid = _fetch_window(start_jd, end_jd)
+        if strip_cutouts:
+            for alert in valid:
+                for attr in _CUTOUT_KEYS:
+                    if hasattr(alert, attr):
+                        setattr(alert, attr, None)
+        if verbose:
+            print(f"{len(valid):,} alerts")
+        return valid, []
 
     def _save_chunk(alerts, chunk_start_jd, chunk_end_jd):
         path = Path(base_path) / f"alerts_{survey}_{_jd_to_datestr(chunk_start_jd)}_to_{_jd_to_datestr(chunk_end_jd)}.json.gz"
@@ -245,27 +265,42 @@ def babamul_get_alerts(
     start = _to_jd(start_time) if start_time is not None else Time("2026-04-01").jd
     end   = _to_jd(end_time)   if end_time   is not None else Time.now().jd
 
-    alert_model = ZtfAlert if survey == "ZTF" else LsstAlert
+    alert_model = ZtfAlert if survey == "ZTF" else (LsstAlert if survey != "ROMAN" else None)
+
+    # Roman uses 'reliability' instead of 'drb', and doesn't support
+    # star/near_brightstar/stationary API filters. Skip these for ROMAN and
+    # apply reliability filtering locally in roman_generic_filter instead.
+    _lsst_ztf_only = {}
+    if survey != "ROMAN":
+        _lsst_ztf_only = {
+            "is_star": is_star,
+            "is_near_brightstar": is_near_brightstar,
+            "is_stationary": is_stationary,
+            "min_drb": min_drb,
+            "max_drb": max_drb,
+        }
+
     base_params = {k: v for k, v in {
         "object_id": object_id, "ra": ra, "dec": dec,
         "radius_arcsec": radius_arcsec,
         "min_magpsf": min_magpsf, "max_magpsf": max_magpsf,
-        "min_drb": min_drb,
-        "is_rock": is_rock, "is_star": is_star,
-        "is_near_brightstar": is_near_brightstar, "is_stationary": is_stationary,
+        "is_rock": is_rock,
+        **_lsst_ztf_only,
     }.items() if v is not None}
 
     _repo_root = Path(__file__).resolve().parents[3]
-    base_path = Path(checkpoint_path) if checkpoint_path else _repo_root / "data" / "lsst_alert_download" / "raw_files"
+    base_path = Path(checkpoint_path) if checkpoint_path else _repo_root / "data" / "alert_download" / "raw_files"
     if save:
         Path(base_path).mkdir(parents=True, exist_ok=True)
 
     # ── Fetch ─────────────────────────────────────────────────────────────────
 
     all_alerts, all_skipped = [], []
+    total_fetched = 0
 
     if start is None or end is None or math.ceil(end) - math.floor(start) <= 1:
         all_alerts, all_skipped = _fetch_and_validate(start, end)
+        total_fetched = len(all_alerts)
         if save and all_alerts:
             _save_chunk(all_alerts, math.floor(start), math.ceil(end))
     else:
@@ -286,8 +321,8 @@ def babamul_get_alerts(
                 if save and night_start - chunk_start_jd >= checkpoint_every:
                     _save_chunk(chunk_alerts, chunk_start_jd, night_start)
                     last_saved_jd = night_start
-                    all_alerts.extend(chunk_alerts)
-                    chunk_alerts = []
+                    total_fetched += len(chunk_alerts)
+                    chunk_alerts = []  # free memory — data is on disk
                     chunk_start_jd = night_start
 
         except BaseException as e:
@@ -315,11 +350,12 @@ def babamul_get_alerts(
             if save:
                 _save_chunk(chunk_alerts, chunk_start_jd, night_start)
             all_alerts.extend(chunk_alerts)
+            total_fetched += len(chunk_alerts)
 
     if all_skipped:
         print(f"Skipped {len(all_skipped):,} invalid alerts.")
 
-    print(f"Total alerts fetched: {len(all_alerts):,}.")
+    print(f"Total alerts fetched: {total_fetched:,}.")
     return all_alerts
 
 # ── I/O ───────────────────────────────────────────────────────────────────────
@@ -361,7 +397,15 @@ def save_alerts(alerts, path="alerts.json.gz"):
             print(f"Warning: could not read existing file ({e}), starting fresh.")
             existing = []
 
-    new_records = [a.model_dump() for a in alerts if a.objectId not in existing_ids]
+    new_records = []
+    for a in alerts:
+        if isinstance(a, dict):
+            oid = a.get("objectId")
+            if oid not in existing_ids:
+                new_records.append(a)
+        else:
+            if a.objectId not in existing_ids:
+                new_records.append(a.model_dump())
     skipped = len(alerts) - len(new_records)
 
     with gzip.open(path, "wt") as f:
@@ -431,7 +475,7 @@ def fetch_latest_alerts(object_ids, survey="LSST", save=True, verbose=True):
         "LSST" or "ZTF". Default "LSST".
     save : bool
         If True (default), save the fetched alerts to
-        data/lsst_alert_download/raw_files/latest_alerts_{survey}.json.gz.
+        data/alert_download/raw_files/latest_alerts_{survey}.json.gz.
     verbose : bool
         If True (default), print progress per object.
 
@@ -455,7 +499,7 @@ def fetch_latest_alerts(object_ids, survey="LSST", save=True, verbose=True):
     print(f"Fetched {len(latest):,}/{len(object_ids):,} objects ({len(failed):,} failed).")
     if save and latest:
         _repo_root = Path(__file__).resolve().parents[3]
-        out_path = _repo_root / "data" / "lsst_alert_download" / "raw_files" / f"latest_alerts_{survey}.json.gz"
+        out_path = _repo_root / "data" / "alert_download" / "raw_files" / f"latest_alerts_{survey}.json.gz"
         save_alerts(latest, out_path)
     return latest
 
@@ -514,7 +558,7 @@ def combine_alert_files(input_dir, output_path, pattern="*.json.gz", input_files
     Parameters
     ----------
     input_dir : str or Path
-        Directory containing chunk files (e.g. "data/lsst_alert_download/raw_files").
+        Directory containing chunk files (e.g. "data/alert_download/raw_files").
     output_path : str or Path
         Destination file for the combined output.
     pattern : str

@@ -10,8 +10,10 @@ from pathlib import Path
 import pandas as pd
 
 import dotenv
+import requests
 
 from thor.utils import filter_functions
+from thor.utils.filter_functions import catalog_filter
 from thor.utils.fetch_alerts import babamul_get_alerts, angular_sep_to_parsecs_with_error
 from thor.utils.bookkeeeping import Slacker, RateLimiter, post_candidate_to_fritz, post_auto_annotation_fritz
 
@@ -19,15 +21,35 @@ Z_COLS     = {"z", "Z_BEST", "ZPHOT", "zfinal", "zpdf_med"}
 Z_UNC_COLS = {"z_unc", "z_err", "z_phot_err", "zphot_err", "ez_best", "redshift_err"}
 
 
+def _is_already_exists_error(e: Exception) -> bool:
+    """Return True if the exception indicates the object already exists on Fritz."""
+    if isinstance(e, requests.HTTPError) and e.response is not None:
+        if e.response.status_code == 409:
+            return True
+        if e.response.status_code == 400:
+            text = e.response.text.lower()
+            if "already exists" in text or "duplicate" in text:
+                return True
+    return False
+
+
 def _fritz_call_with_retry(fn, *args, fail_log, obj_id, label, **kwargs):
-    """Call a Fritz API function; retry once after 5 s on failure and log persistent errors."""
+    """Call a Fritz API function; retry once after 5 s on failure and log persistent errors.
+
+    Duplicate/already-exists responses (HTTP 409 or 400 with 'already exists'/'duplicate'
+    in the body) are silently ignored — they indicate the object was posted in a prior run.
+    """
     try:
         fn(*args, **kwargs)
     except Exception as e:
+        if _is_already_exists_error(e):
+            return
         time.sleep(5)
         try:
             fn(*args, **kwargs)
         except Exception as e2:
+            if _is_already_exists_error(e2):
+                return
             fail_log.parent.mkdir(parents=True, exist_ok=True)
             with open(fail_log, "a") as f:
                 f.write(f"object_id={obj_id}  call={label}  error={e2}\n")
@@ -257,7 +279,7 @@ def build_catalog_dict(row) -> dict:
     def clean(d):                                                                                                                                                                        
         return {k: v for k, v in d.items() if not (v is None or v != v or v == 0)}                                                                                                     
 
-    catalog = str(row['best_cat'])
+    catalog = str(row.get('source_catalog') or row['best_cat'])
     result = {catalog: clean({
         'host1_id': native(row['host_objID']),
         'host1_total_posterior': r3(row['host_total_posterior']),
@@ -291,6 +313,73 @@ def build_catalog_dict(row) -> dict:
     return result
 
 
+def _fetch_roman_per_field(start: str, end: str, save: bool) -> list[dict]:
+    """
+    Fetch Roman alerts field-by-field using tiled 600" cone searches.
+
+    Roman's API does not support offset pagination, so fetching the full sky
+    hits the per-window cap.  By restricting each query to a 600"-radius circle
+    we keep alert density well under the cap.  The field bounding boxes from
+    catalogs_catalog.py are covered with a grid of overlapping tiles.
+
+    Returns a deduplicated list of raw alert dicts (keyed by objectId).
+    """
+    from thor.catalogs_catalog import catalogs as _catalog_meta
+
+    # 600" is the documented API radius limit.
+    # Grid spacing = radius × √2 guarantees every point in the bounding box
+    # is within 600" of at least one tile centre.
+    _MAX_RADIUS_ARCSEC = 600
+    _SPACING_DEG       = (_MAX_RADIUS_ARCSEC / 3600) * math.sqrt(2)   # ≈ 0.236°
+
+    seen: dict[str, dict] = {}  # objectId → alert, for deduplication
+
+    for fname, meta in _catalog_meta.items():
+        ra_lo,  ra_hi  = meta["ra_range"]
+        dec_lo, dec_hi = meta["dec_range"]
+
+        # Build grid of tile centres covering the bounding box
+        ra_centers, dec_centers = [], []
+        r = ra_lo
+        while r < ra_hi:
+            ra_centers.append(r)
+            r += _SPACING_DEG
+        ra_centers.append(ra_hi)   # ensure far edge is included
+
+        d = dec_lo
+        while d < dec_hi:
+            dec_centers.append(d)
+            d += _SPACING_DEG
+        dec_centers.append(dec_hi)
+
+        n_tiles = len(ra_centers) * len(dec_centers)
+        field   = fname.replace(".fits", "")
+        print(f"{field}: {n_tiles} tiles ({len(ra_centers)} RA × {len(dec_centers)} Dec)...")
+
+        for ra_c in ra_centers:
+            for dec_c in dec_centers:
+                tile_alerts = babamul_get_alerts(
+                    survey="ROMAN",
+                    start_time=start,
+                    end_time=end,
+                    ra=ra_c,
+                    dec=dec_c,
+                    radius_arcsec=_MAX_RADIUS_ARCSEC,
+                    is_rock=False,
+                    save=save,
+                )
+                for alert in tile_alerts:
+                    oid = alert.get("objectId")
+                    if oid is not None and oid not in seen:
+                        seen[oid] = alert
+
+        print(f"  {field}: {len(seen):,} unique alerts accumulated so far.")
+
+    total = len(seen)
+    print(f"Roman per-field fetch complete: {total:,} unique alerts across all fields.")
+    return list(seen.values())
+
+
 def main():
     dotenv.load_dotenv()
     parser = argparse.ArgumentParser(description="Fetch LSST alerts and crossmatch against catalogs.")
@@ -305,7 +394,7 @@ def main():
     parser.add_argument(
         "--save_raw_alerts",
         action="store_true",
-        help="Save fetched alerts to data/lsst_alert_download/raw_files/ (default: off).",
+        help="Save fetched alerts to data/alert_download/raw_files/ (default: off).",
     )
     parser.add_argument(
         "--save_result",
@@ -334,27 +423,48 @@ def main():
         choices=["conesearch", "prost"],
         help="Crossmatch method: conesearch (default) or prost (probabilistic host association).",
     )
+    parser.add_argument(
+        "--survey",
+        default="LSST",
+        choices=["ZTF", "LSST", "ROMAN"],
+        help="Survey to fetch alerts from (default: LSST).",
+    )
     args = parser.parse_args()
 
+    if args.survey == "ROMAN" and args.additional_filtering is not None:
+        parser.error("--additional_filtering is not supported for --survey ROMAN (tde_filter requires babamul model objects).")
+
     # ── Fetch alerts ──────────────────────────────────────────────────────────
-    loaded_alerts = babamul_get_alerts(
-        survey="LSST",
-        start_time=args.start,
-        end_time=args.end,
-        min_drb=0.4,
-        is_rock=False,
-        is_star=False,
-        is_near_brightstar=False,
-        is_stationary=True,
-        save=args.save_raw_alerts,
-    )
+    if args.survey == "ROMAN":
+        # Fetch per catalog field using tiled cone searches to avoid the
+        # per-window cap that affects full-sky Roman fetches.
+        loaded_alerts = _fetch_roman_per_field(args.start, args.end, args.save_raw_alerts)
+    else:
+        fetch_kwargs = dict(
+            survey=args.survey,
+            start_time=args.start,
+            end_time=args.end,
+            min_drb=0.4,
+            is_rock=False,
+            save=args.save_raw_alerts,
+            is_star=False,
+            is_near_brightstar=False,
+            is_stationary=True,
+        )
+        loaded_alerts = babamul_get_alerts(**fetch_kwargs)
     print(f"Loaded {len(loaded_alerts):,} alerts.")
 
     # ── Generic cuts ──────────────────────────────────────────────────────────
-    filtered_alerts = filter_functions.filter_alerts(
-        loaded_alerts,
-        filter_functions.generic_filter,
-    )
+    if args.survey == "ROMAN":
+        filtered_alerts = filter_functions.filter_alerts(
+            loaded_alerts,
+            filter_functions.roman_generic_filter,
+        )
+    else:
+        filtered_alerts = filter_functions.filter_alerts(
+            loaded_alerts,
+            filter_functions.generic_filter,
+        )
 
     # ── Deduplicate to unique objects ─────────────────────────────────────────
     filtered_objects = filter_functions.deduplicate_alerts(filtered_alerts)
@@ -376,9 +486,15 @@ def main():
             radius_arcsec=10.0,
         )
         n_before = len(filtered_objects)
-        filtered_objects = [a for a in filtered_objects if a.objectId in cone_matches]
+        filtered_objects = [
+            a for j, a in enumerate(filtered_objects)
+            if filter_functions._alert_id(a, j) in cone_matches
+        ]
         n_after = len(filtered_objects)
         print(f"10\" pre-filter: cut {n_before - n_after} candidates, running prost on {n_after}.")
+        if n_after == 0:
+            print("No candidates remain after pre-filter — skipping prost.")
+            return
 
     import time
     _t0 = time.monotonic()
@@ -388,6 +504,26 @@ def main():
     )
     _elapsed_min = (time.monotonic() - _t0) / 60
     print(f"\nRan crossmatch in {_elapsed_min:.1f} minutes on {len(filtered_objects):,} alerts from {args.start} to {args.end}.")
+
+    if args.method == "prost" and not crossmatched_objects.empty:
+        _PROST_SEP_ARCSEC = 2.0
+        n_before = len(crossmatched_objects)
+        crossmatched_objects = crossmatched_objects[
+            crossmatched_objects['host_offset_mean'].notna() &
+            (crossmatched_objects['host_offset_mean'] <= _PROST_SEP_ARCSEC)
+        ].reset_index(drop=True)
+        print(f"Separation <= {_PROST_SEP_ARCSEC}\": {len(crossmatched_objects)}/{n_before} prost matches retained.")
+
+        _Z_MIN = 0.3
+        n_before = len(crossmatched_objects)
+        crossmatched_objects = crossmatched_objects[
+            crossmatched_objects['host_redshift_mean'].notna() &
+            (crossmatched_objects['host_redshift_mean'] >= _Z_MIN)
+        ].reset_index(drop=True)
+        print(f"z >= {_Z_MIN}: {len(crossmatched_objects)}/{n_before} prost matches retained.")
+
+    if args.method == "conesearch" and crossmatched_objects:
+        crossmatched_objects = catalog_filter(crossmatched_objects)
 
     timestamp = datetime.now(tz=timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     repo_root = Path(__file__).resolve().parents[2]
@@ -452,7 +588,10 @@ def main():
             crossmatched_objects.to_csv(out_file, index=False)
             print(f"\nSaved {len(crossmatched_objects):,} prost results to {out_file}")
         if args.scan and not crossmatched_objects.empty:
-            _launch_scan_notebook(crossmatched_objects['name'].tolist())
+            if args.survey == "ROMAN":
+                print("--scan is not supported for ROMAN (babamul scan_alerts requires a babamul model).")
+            else:
+                _launch_scan_notebook(crossmatched_objects['name'].tolist())
         return
 
     # ── Report ────────────────────────────────────────────────────────────────
@@ -480,11 +619,18 @@ def main():
         fail_log = out_dir / f"failed_fritz_posts_{date_str}.txt"
         for obj_id, obj in crossmatched_objects.items():
             alert = obj["LSST"]
+            # Support both babamul model objects and raw Roman dicts
+            if isinstance(alert, dict):
+                alert_ra  = alert.get("ra") or alert.get("candidate", {}).get("ra")
+                alert_dec = alert.get("dec") or alert.get("candidate", {}).get("dec")
+            else:
+                alert_ra  = alert.candidate.ra
+                alert_dec = alert.candidate.dec
             _fritz_call_with_retry(
                 post_candidate_to_fritz,
                 object_id=str(obj_id),
-                ra=alert.ra,
-                dec=alert.dec,
+                ra=alert_ra,
+                dec=alert_dec,
                 time=passedtime,
                 filter_ids=filterid,
                 broker_id=boomid,
@@ -524,7 +670,10 @@ def main():
 
     # ── Optionally scan in Jupyter ────────────────────────────────────────────
     if args.scan:
-        _launch_scan_notebook(list(crossmatched_objects.keys()))
+        if args.survey == "ROMAN":
+            print("--scan is not supported for ROMAN (babamul scan_alerts requires a babamul model).")
+        else:
+            _launch_scan_notebook(list(crossmatched_objects.keys()))
 
     # ── Optionally save results ───────────────────────────────────────────────
     if not args.save_result:

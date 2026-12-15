@@ -62,6 +62,24 @@ _DDF_LABEL_OFFSETS = {
 }
 
 
+# ── Alert accessors (work for both babamul models and raw Roman dicts) ─────────
+
+def _cand(a, field, default=None):
+    """Get a candidate field from a babamul alert model or a raw Roman dict."""
+    if isinstance(a, dict):
+        return a.get("candidate", {}).get(field, default)
+    return getattr(a.candidate, field, default)
+
+def _alert_oid(a):
+    if isinstance(a, dict):
+        return a.get("objectId", "")
+    return a.objectId
+
+def _band_str(a):
+    b = _cand(a, "band")
+    return (b.value if hasattr(b, "value") else str(b)) if b is not None else "?"
+
+
 # ── Summaries ──────────────────────────────────────────────────────────────────
 
 def summarize_night(alerts):
@@ -75,25 +93,23 @@ def summarize_night(alerts):
         print("No alerts to summarize.")
         return
 
-    def band_str(a):
-        b = a.candidate.band
-        return (b.value if hasattr(b, "value") else str(b)) if b is not None else "?"
-
     n_alerts  = len(alerts)
-    n_objects = len({a.objectId for a in alerts})
-    n_visits  = len({a.candidate.visit for a in alerts})
+    n_objects = len({_alert_oid(a) for a in alerts})
+    n_visits  = len({_cand(a, "visit") for a in alerts})
 
-    jds     = [a.candidate.jd for a in alerts]
-    t_start = Time(min(jds), format="jd", scale="utc").to_datetime().strftime("%Y-%m-%d %H:%M")
-    t_end   = Time(max(jds), format="jd", scale="utc").to_datetime().strftime("%Y-%m-%d %H:%M")
+    jds     = [_cand(a, "jd") for a in alerts]
+    jds     = [j for j in jds if j is not None]
+    t_start = Time(min(jds), format="jd", scale="utc").to_datetime().strftime("%Y-%m-%d %H:%M") if jds else "?"
+    t_end   = Time(max(jds), format="jd", scale="utc").to_datetime().strftime("%Y-%m-%d %H:%M") if jds else "?"
 
-    bands       = [band_str(a) for a in alerts]
+    bands       = [_band_str(a) for a in alerts]
     band_counts = Counter(bands)
     band_visits, band_mags = {}, {}
     for band in band_counts:
-        ba = [a for a in alerts if band_str(a) == band]
-        band_visits[band] = len({a.candidate.visit for a in ba})
-        mags = [a.candidate.magpsf for a in ba if a.candidate.magpsf is not None]
+        ba = [a for a in alerts if _band_str(a) == band]
+        band_visits[band] = len({_cand(a, "visit") for a in ba})
+        mags = [_cand(a, "magpsf") for a in ba]
+        mags = [m for m in mags if m is not None]
         band_mags[band] = (np.median(mags), min(mags), max(mags)) if mags else (None, None, None)
 
     print("=== Night(s) Summary ===")
@@ -115,13 +131,9 @@ def summarize_ddf_alerts(alerts, radius_deg=_DDF_RADIUS): #FIXME: naive crossmat
         print("No alerts.")
         return
 
-    def band_str(a):
-        b = a.candidate.band
-        return (b.value if hasattr(b, "value") else str(b)) if b is not None else "?"
-
     coords = SkyCoord(
-        ra  = [a.candidate.ra  for a in alerts],
-        dec = [a.candidate.dec for a in alerts],
+        ra  = [_cand(a, "ra")  for a in alerts],
+        dec = [_cand(a, "dec") for a in alerts],
         unit="deg",
     )
 
@@ -132,7 +144,7 @@ def summarize_ddf_alerts(alerts, radius_deg=_DDF_RADIUS): #FIXME: naive crossmat
         if not in_field:
             print(f"  {name:<12}  {'—':>7}")
         else:
-            bands = ", ".join(sorted({band_str(a) for a in in_field}))
+            bands = ", ".join(sorted({_band_str(a) for a in in_field}))
             print(f"  {name:<12}  {len(in_field):>7,}  {bands}")
 
 # ── Plots ──────────────────────────────────────────────────────────────────────
@@ -350,10 +362,6 @@ def plot_skymap(alerts=None, ra=None, dec=None, title=None, heatmap=False, bin_s
 
     alerts may be None when plot_catalogs or plot_ddf is set.
     """
-    def band_str(a):
-        b = a.candidate.band
-        return (b.value if hasattr(b, "value") else str(b)) if b is not None else "?"
-
     if alerts is None and ra is None and not plot_catalogs and not plot_ddf:
         print("Nothing to plot.")
         return
@@ -374,8 +382,8 @@ def plot_skymap(alerts=None, ra=None, dec=None, title=None, heatmap=False, bin_s
             alerts_for_heatmap = bool(alerts)
 
         if alerts_for_heatmap and ra is None:
-            all_ras  = np.array([a.candidate.ra  for a in alerts])
-            all_decs = np.array([a.candidate.dec for a in alerts])
+            all_ras  = np.array([_cand(a, "ra")  for a in alerts])
+            all_decs = np.array([_cand(a, "dec") for a in alerts])
 
         if alerts_for_heatmap or ra is not None:
             # Remap RA to [-180, 180] so bin edges stay monotonic for pcolormesh.
@@ -445,13 +453,13 @@ def plot_skymap(alerts=None, ra=None, dec=None, title=None, heatmap=False, bin_s
         return
 
     # --- scatter plot ---
-    all_mags  = np.array([a.candidate.magpsf for a in alerts])
-    mag_max   = all_mags.max()
-    mag_range = (all_mags.max() - all_mags.min()) or 1.0
+    all_mags  = np.array([_cand(a, "magpsf") for a in alerts], dtype=float)
+    mag_max   = np.nanmax(all_mags)
+    mag_range = (np.nanmax(all_mags) - np.nanmin(all_mags)) or 1.0
 
     by_band = defaultdict(list)
     for a in alerts:
-        by_band[band_str(a)].append(a)
+        by_band[_band_str(a)].append(a)
 
     fig = plt.figure(figsize=(15, 7), facecolor="#0f0f1a")
     gs  = fig.add_gridspec(2, 2, width_ratios=[2, 1], height_ratios=[5, 2],
@@ -471,9 +479,9 @@ def plot_skymap(alerts=None, ra=None, dec=None, title=None, heatmap=False, bin_s
 
     for band in sorted(by_band):
         ba    = by_band[band]
-        ras   = np.array([a.candidate.ra  for a in ba])
-        decs  = np.array([a.candidate.dec for a in ba])
-        mags  = np.array([a.candidate.magpsf for a in ba])
+        ras   = np.array([_cand(a, "ra")     for a in ba])
+        decs  = np.array([_cand(a, "dec")    for a in ba])
+        mags  = np.array([_cand(a, "magpsf") for a in ba], dtype=float)
         color = BAND_COLORS.get(band, "#aec7e8")
         sizes = (mag_max - mags) / mag_range
 

@@ -277,7 +277,7 @@ def crossmatch_dp2_cosmos(
         data/coadd_experiments/dp2_objects_cosmos.parquet under the repo root.
     cosmos_path : str, optional
         Path to the COSMOS2025 FITS catalog.  Defaults to
-        data/catalogs/COSMOS2025_cut.fits under the repo root.
+        data/catalogs/COSMOS.fits under the repo root (COSMOS2025 rows filtered automatically).
     radius_arcsec : float
         Conesearch match radius in arcseconds (default 1.0").
     sigma_thresh : float
@@ -341,7 +341,7 @@ def crossmatch_dp2_cosmos(
     if dp2_path is None:
         dp2_path = _REPO_ROOT / "data" / "coadd_experiments" / "dp2_objects_cosmos.parquet"
     if cosmos_path is None:
-        cosmos_path = _REPO_ROOT / "data" / "catalogs" / "COSMOS2025_cut.fits"
+        cosmos_path = _REPO_ROOT / "data" / "catalogs" / "COSMOS.fits"
 
     band_map = cat_band_map if cat_band_map is not None else _BAND_MAP
     band_err_map = cat_band_err_map if cat_band_err_map is not None else _BAND_ERR_MAP
@@ -349,6 +349,14 @@ def crossmatch_dp2_cosmos(
     # ------------------------------------------------------------------ load
     dp2 = pd.read_parquet(dp2_path)
     cosmos = Table.read(cosmos_path).to_pandas()
+    # field files contain multiple source catalogs; keep only COSMOS2025 rows
+    if "catalog" in cosmos.columns:
+        cosmos["catalog"] = cosmos["catalog"].apply(
+            lambda v: v.decode() if isinstance(v, bytes) else str(v)
+        )
+        n_before = len(cosmos)
+        cosmos = cosmos[cosmos["catalog"].str.contains("COSMOS2025", regex=False)].reset_index(drop=True)
+        print(f"Filtered to COSMOS2025 rows: {len(cosmos):,}/{n_before:,} objects retained.")
     if cut_cat_error_mag is not None:
         n_before = len(cosmos)
         err_cols = [c for c in band_err_map.values() if c in cosmos.columns]

@@ -61,6 +61,55 @@ def generic_filter(alerts: list[ZtfAlert | LsstAlert]) -> list[ZtfAlert | LsstAl
     return [a for a in alerts if _keep(a)]
 
 
+def roman_generic_filter(alerts: list[dict]) -> list[dict]:
+    """
+    Filter Roman alerts (raw dicts) with generic quality cuts.
+    Uses 'reliability' (instead of drb) and 'psfRChi2' (instead of psfChi2/psfNdata).
+    Skips LSST-only fields (isDipole, extendedness, shape_flag, centroid_flag, star,
+    near_brightstar, stationary) which Roman does not provide.
+    """
+    def _keep(alert: dict) -> bool:
+        candidate = alert.get("candidate", alert)
+        reliability = alert.get("reliability") or candidate.get("reliability")
+        if reliability is not None and reliability < 0.4:
+            return False
+        psf_rchi2 = candidate.get("psfRChi2")
+        if psf_rchi2 is not None and psf_rchi2 > 10.0:
+            return False
+        snr = candidate.get("snr")
+        if snr is not None and snr < 3.0:
+            return False
+        is_rock = alert.get("properties", {}).get("rock") or candidate.get("is_rock")
+        if is_rock:
+            return False
+        isdiffpos = candidate.get("isdiffpos")
+        if isdiffpos is not None and not isdiffpos:
+            return False
+        return True
+
+    return [a for a in alerts if _keep(a)]
+
+
+def _alert_ra(a) -> float:
+    """Extract RA from a babamul alert model or a raw Roman dict."""
+    if isinstance(a, dict):
+        return a.get("ra") or a.get("candidate", {}).get("ra")
+    return a.candidate.ra
+
+
+def _alert_dec(a) -> float:
+    """Extract Dec from a babamul alert model or a raw Roman dict."""
+    if isinstance(a, dict):
+        return a.get("dec") or a.get("candidate", {}).get("dec")
+    return a.candidate.dec
+
+
+def _alert_id(a, fallback_index: int) -> str:
+    """Extract objectId from a babamul alert model or a raw Roman dict."""
+    if isinstance(a, dict):
+        return a.get("objectId", str(fallback_index))
+    return a.objectId
+
 
 def _band_mags_from_alerts(
     object_alerts: list[ZtfAlert | LsstAlert],
@@ -325,7 +374,7 @@ def filter_alerts(
         alert_list = [v["LSST"] for v in alerts.values()]
         for f in filters:
             alert_list = f(alert_list)
-        surviving_ids = {a.objectId for a in alert_list}
+        surviving_ids = {_alert_id(a, j) for j, a in enumerate(alert_list)}
         result = {obj_id: obj for obj_id, obj in alerts.items() if obj_id in surviving_ids}
         print(f"After filtering, {len(result)} remain.")
         return result
@@ -336,17 +385,21 @@ def filter_alerts(
         print(f"After filtering, {len(result)} remain.")
         return result
 
-def deduplicate_alerts(alerts: list[ZtfAlert | LsstAlert]) -> list[ZtfAlert | LsstAlert]:
+def deduplicate_alerts(alerts) -> list:
     """
-    deduplicate alerts by object objectId, keeping the most recent alert for each
+    deduplicate alerts by object objectId, keeping the most recent alert for each.
+    Supports both babamul model objects and raw Roman dicts.
     """
+    def _jd(a):
+        if isinstance(a, dict):
+            return a.get("candidate", a).get("jd", 0.0) or 0.0
+        return a.candidate.jd or 0.0
+
     alerts_to_scan = {}
     for a in alerts:
-        if (
-            a.objectId not in alerts_to_scan
-            or a.candidate.jd > alerts_to_scan[a.objectId].candidate.jd
-        ):
-            alerts_to_scan[a.objectId] = a
+        oid = _alert_id(a, id(a))
+        if oid not in alerts_to_scan or _jd(a) > _jd(alerts_to_scan[oid]):
+            alerts_to_scan[oid] = a
     alerts_to_scan = list(alerts_to_scan.values())
     print(f"After deduplication, {len(alerts_to_scan)} unique alerts remain.")
     return alerts_to_scan
@@ -354,7 +407,7 @@ def deduplicate_alerts(alerts: list[ZtfAlert | LsstAlert]) -> list[ZtfAlert | Ls
 
 def catalog_filter(
     crossmatched_objects: dict,
-    z_min: float = 0.2,
+    z_min: float = 0.3,
 ) -> dict:
     """
     Filter crossmatched objects dict by crossmatched catalog object features.
@@ -367,7 +420,7 @@ def catalog_filter(
     crossmatched_objects : dict
         Output of catalog_crossmatch.
     z_min : float
-        Minimum redshift. Default 0.2.
+        Minimum redshift. Default 0.3.
 
     Returns
     -------
@@ -396,7 +449,7 @@ def catalog_crossmatch(
     dec: float | list[float] | None = None,
     catalog_name: str | list[str] | None = None,
     catalog_path: str | None = None,
-    radius_arcsec: float = 5.0,
+    radius_arcsec: float = 2.0,
     method: str = "conesearch",
     priors: dict | None = None,
     likes: dict | None = None,
@@ -418,7 +471,7 @@ def catalog_crossmatch(
     catalog_path : str or Path, optional
         Directory containing .fits catalogs. Defaults to data/catalogs/ at the repo root.
     radius_arcsec : float
-        Match radius in arcseconds (conesearch only). Default 5.0.
+        Match radius in arcseconds (conesearch only). Default 2.0.
     method : str
         'conesearch' (default) or 'prost'. conesearch keeps the closest match per
         catalog; prost runs full probabilistic host association via astro_prost.
@@ -450,9 +503,9 @@ def catalog_crossmatch(
         fits_files = [catalog_name] if isinstance(catalog_name, str) else list(catalog_name)
 
     if alerts is not None:
-        ra_list  = [a.candidate.ra  for a in alerts]
-        dec_list = [a.candidate.dec for a in alerts]
-        name_list = [a.objectId for a in alerts]
+        ra_list   = [_alert_ra(a)              for a in alerts]
+        dec_list  = [_alert_dec(a)             for a in alerts]
+        name_list = [_alert_id(a, j) for j, a in enumerate(alerts)]
     else:
         ra_list  = [ra]  if isinstance(ra,  (int, float)) else list(ra)
         dec_list = [dec] if isinstance(dec, (int, float)) else list(dec)
@@ -511,7 +564,7 @@ def catalog_crossmatch(
     result = {}
     inputs = alerts if alerts is not None else list(range(len(ra_list)))
     for j, inp in enumerate(inputs):
-        obj_id = inp.objectId if alerts is not None else j
+        obj_id = _alert_id(inp, j) if alerts is not None else j
         cat_entries = {stem: rows[j][1] for stem, rows in catalog_results.items()}
         if any(v is not None for v in cat_entries.values()):
             result[obj_id] = {"LSST": inp, **cat_entries}
@@ -540,6 +593,9 @@ def _crossmatch_prost(ra_list, dec_list, name_list, fits_files, catalog_path, pr
     from astro_prost import associate_sample
 
     prost_keys = []
+    # keep loaded DataFrames so we can look up per-row source catalog labels after prost runs
+    key_to_df: dict[str, pd.DataFrame] = {}
+
     for fname in fits_files:
         key = _fits_stem_to_prost_key(fname)
         if key not in _PROST_REGISTERED:
@@ -557,10 +613,26 @@ def _crossmatch_prost(ra_list, dec_list, name_list, fits_files, catalog_path, pr
             if 'id' not in cols_lower:
                 df = df.reset_index(drop=True)
                 df.insert(0, 'id', df.index.astype(str))
+            else:
+                df['id'] = df['id'].astype(str)
+
+            # decode bytes columns (FITS strings round-trip as bytes)
+            for col in df.columns:
+                if df[col].dtype == object:
+                    df[col] = df[col].apply(
+                        lambda v: v.decode() if isinstance(v, bytes) else v
+                    )
 
             register_local_catalog(key, df, catalog_label=fname, z_col=z_col, z_std_col=z_std_col)
             _PROST_REGISTERED.add(key)
             print(f"Registered {fname} as prost catalog '{key}' (z={z_col}, z_std={z_std_col}).")
+            key_to_df[key] = df
+        else:
+            # already registered in a previous call — reload for the lookup
+            df = Table.read(catalog_path / fname).to_pandas()
+            if 'id' in df.columns:
+                df['id'] = df['id'].astype(str)
+            key_to_df[key] = df
 
         prost_keys.append(key)
 
@@ -595,12 +667,29 @@ def _crossmatch_prost(ra_list, dec_list, name_list, fits_files, catalog_path, pr
         parallel=False,
     )
 
+    # --- look up per-row source catalog label from the field file's 'catalog' column ---
+    def _resolve_source_catalog(row, prefix="host"):
+        prost_key = str(row.get("best_cat", "")) if prefix == "host" else str(row.get(f"{prefix}_best_cat", ""))
+        obj_id    = row.get(f"{prefix}_objID")
+        if prost_key not in key_to_df or obj_id is None or (isinstance(obj_id, float) and np.isnan(obj_id)):
+            return prost_key
+        field_df = key_to_df[prost_key]
+        if "catalog" not in field_df.columns:
+            return prost_key
+        match = field_df[field_df["id"] == str(obj_id)]
+        if match.empty:
+            return prost_key
+        val = match["catalog"].iloc[0]
+        return val.decode() if isinstance(val, bytes) else str(val)
+
+    results["source_catalog"] = results.apply(_resolve_source_catalog, axis=1)
+
     confident = results[results['host_total_posterior'] > 0.3]
     print(f"\nProst: {len(confident)}/{len(results)} transients with host_total_posterior > 0.3:")
     for _, row in confident.iterrows():
         print(
             f"  {row['name']}  ->  host {row['host_objID']}  "
-            f"(cat={row['best_cat']}, posterior={row['host_total_posterior']:.3f}, "
+            f"(cat={row['source_catalog']}, posterior={row['host_total_posterior']:.3f}, "
             f"ra={row['host_ra']:.5f}, dec={row['host_dec']:.5f})"
         )
 
@@ -626,27 +715,39 @@ def _resolve_catalog_path(catalog_path: str | Path | None) -> Path:
 
 
 def _load_redshifts(catalog_path: Path, z_range: tuple[float, float]) -> dict[str, np.ndarray]:
-    """Return dict mapping group name → combined valid-z array, skipping SPECZ files."""
+    """Return dict mapping source catalog label → combined valid-z array.
+
+    Reads the 'catalog' column from each field FITS file to group objects by
+    their source catalog (ASTRODEEP, CLAUDS, COSMOS2025).  SPECZ_LBG rows are
+    skipped.  For ASTRODEEP rows, zspec is preferred over zphot where valid.
+    """
     fits_files = sorted(f for f in os.listdir(catalog_path) if f.endswith(".fits"))
     if not fits_files:
         raise FileNotFoundError(f"No .fits files found in {catalog_path}")
 
     grouped: dict[str, list[np.ndarray]] = {g: [] for g in _CATALOG_GROUPS}
     for fname in fits_files:
-        group = next((g for g in _CATALOG_GROUPS if fname.startswith(g)), None)
-        if group is None:
-            continue  # skip SPECZ and anything else not in the three groups
-        with fits.open(catalog_path / fname) as hdul:
-            data = hdul[1].data
-            cols = [c.name.lower() for c in hdul[1].columns]
-        if "zspec" in cols:
-            zspec = data["zspec"].astype(float)
-            zphot = data["zphot"].astype(float)
-            z = np.where(zspec > 0, zspec, zphot)
-        else:
-            z = data["z"].astype(float)
-        valid = np.isfinite(z) & (z >= z_range[0]) & (z <= z_range[1])
-        grouped[group].append(z[valid])
+        t = Table.read(catalog_path / fname)
+        df = t.to_pandas()
+        if "catalog" not in df.columns or "z" not in df.columns:
+            continue
+        # decode bytes if needed
+        df["catalog"] = df["catalog"].apply(
+            lambda v: v.decode() if isinstance(v, bytes) else str(v)
+        )
+        for group in _CATALOG_GROUPS:
+            mask = df["catalog"].str.contains(group, regex=False)
+            subset = df[mask].copy()
+            if subset.empty:
+                continue
+            if group == "ASTRODEEP" and "zspec" in df.columns and "zphot" in df.columns:
+                zspec = pd.to_numeric(subset["zspec"], errors="coerce").fillna(-1).values
+                zphot = pd.to_numeric(subset["zphot"], errors="coerce").fillna(-1).values
+                z = np.where(zspec > 0, zspec, zphot)
+            else:
+                z = pd.to_numeric(subset["z"], errors="coerce").values
+            valid = np.isfinite(z) & (z >= z_range[0]) & (z <= z_range[1])
+            grouped[group].append(z[valid])
 
     return {
         g: np.concatenate(arrs) if arrs else np.array([])
@@ -745,11 +846,15 @@ def plot_luminosity_mass_distribution(
     """
     catalog_path = _resolve_catalog_path(catalog_path)
 
-    with fits.open(catalog_path / "COSMOS2025_cut.fits") as hdul:
-        data = hdul[1].data
-    z = data["z"].astype(float)
-    mabs_r = data["mabs_r"].astype(float)
-    mass = data["mass_med"].astype(float)
+    df = Table.read(catalog_path / "COSMOS.fits").to_pandas()
+    if "catalog" in df.columns:
+        df["catalog"] = df["catalog"].apply(
+            lambda v: v.decode() if isinstance(v, bytes) else str(v)
+        )
+        df = df[df["catalog"].str.contains("COSMOS2025", regex=False)]
+    z      = pd.to_numeric(df["z"],        errors="coerce").values
+    mabs_r = pd.to_numeric(df["mabs_r"],   errors="coerce").values
+    mass   = pd.to_numeric(df["mass_med"], errors="coerce").values
 
     # mask sentinels
     good = np.isfinite(z) & np.isfinite(mabs_r) & np.isfinite(mass) & (z > 0) & (z < 10) & (mabs_r > -40) & (mass > 0)
